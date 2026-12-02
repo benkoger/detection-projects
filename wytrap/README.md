@@ -140,6 +140,28 @@ images where any classifier said so, `--images FILE` takes a list of paths
 `--remap /project/uwyo-0007/data=/Users/me/data` opens images synced to
 another machine. `index.csv` beside the JPEGs lists what was drawn.
 
+To page through runs instead, with filters:
+
+```bash
+wytrap view /data/CameraTrap_test/output --logs /project/uwyo-0007/software/detection-projects/logs
+```
+
+finds every run folder (`all_records.jsonl`) under the folders given and
+opens a page on `localhost:8765`: a grid of images with their boxes and
+headline label, filters by label, detector score, quality and file name,
+and a full-size view with each box's top-k labels (arrow keys to step).
+Pick a second run under *compare* to see both labels per box, and tick
+`disagree only` for the images the two runs name differently. `--logs`
+adds a tab listing the Slurm logs. `--remap OLD=NEW` works as for `draw`;
+from a laptop with the project folder mounted at `~/aiwyproject`:
+
+```bash
+wytrap view ~/aiwyproject/data/CameraTrap_test/output \
+    --remap /cluster/ai4wy/project/uwyo-0007=$HOME/aiwyproject \
+    --remap /project/uwyo-0007=$HOME/aiwyproject \
+    --logs ~/aiwyproject/software/detection-projects/logs
+```
+
 With labels (a `labels.json` as written by `scripts/fetch_idaho_subset.py`):
 
 ```bash
@@ -247,6 +269,7 @@ wytrap/
   evaluate.py        image-level evaluation
   merge.py           side-by-side tables
   draw.py            boxes and labels drawn onto the images (Pillow only)
+  view.py, view.html local web page to browse runs (standard library + Pillow)
   census.py          per-camera label counts audited against a vocabulary
   gbif.py            vocabulary from GBIF occurrence records in a region
   species_lists.py   built-in BioCLIP species lists (wyoming_all, ...)
