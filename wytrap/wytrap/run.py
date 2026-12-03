@@ -426,7 +426,7 @@ def reclassify(records_path: str | Path,
     plog("Initializing wytrap classify", banner=True)
     _log_environment(plog)
     plog(f"log file          : {log_file}")
-    plog(f"records           : {records_path}")
+    plog(f"boxes from        : {records_path}  (labels are written to this run's own all_records.jsonl)")
     plog(f"output dir        : {output_dir}")
     plog(f"classifier        : {classifier.name}")
     for k, v in classifier.describe().items():
@@ -442,7 +442,10 @@ def reclassify(records_path: str | Path,
     if jsonl_path.exists():        # a re-run must not append to the old aggregate
         jsonl_path.unlink()
     _write_manifest(output_dir, classifier, {
-        "command": "classify", "records": str(records_path), "images": len(records)})
+        "command": "classify", "images": len(records),
+        # where the detector boxes came from (shared by every classifier on
+        # this data); this run's labels are in its own all_records.jsonl
+        "boxes_from": str(records_path)})
 
     def make_record(r: dict) -> ImageRecord:
         dets = [DetectionRecord(**{k: v for k, v in d.items() if k in DetectionRecord.__dataclass_fields__})

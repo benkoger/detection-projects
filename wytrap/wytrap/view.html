@@ -96,6 +96,8 @@
     <h3>Filters</h3>
     <label class="row">min detector score <b id="detv">0.50</b></label>
     <input type="range" id="det" min="0" max="1" step="0.05" value="0.5" style="width:100%">
+    <label class="row">min classifier score <b id="clsv">0.00</b></label>
+    <input type="range" id="clsmin" min="0" max="1" step="0.05" value="0" style="width:100%">
     <label class="row"><input type="checkbox" id="okOnly"> quality-ok boxes only</label>
     <label class="row"><input type="checkbox" id="empty"> include images with no box</label>
     <label class="row"><input type="checkbox" id="people" checked> include person / vehicle-only</label>
@@ -108,7 +110,7 @@
       <option value="clsl">classifier score, low first</option>
       <option value="n">number of boxes</option>
     </select>
-    <h3>Labels (any box) <a href="#" id="clearLab" class="muted" style="float:right">clear</a></h3>
+    <h3>Labels (boxes passing filters) <a href="#" id="clearLab" class="muted" style="float:right">clear</a></h3>
     <div class="labels" id="labels"></div>
   </aside>
   <div id="content">
@@ -138,7 +140,7 @@
 const PAGE = 120;
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-let runs = [], cur = null, cmp = null, cmpMap = null, view = [], page = 0, labelSel = new Set(), di = -1;
+let showHidden = false, runs = [], cur = null, cmp = null, cmpMap = null, view = [], page = 0, labelSel = new Set(), di = -1;
 
 async function getJSON(u) { const r = await fetch(u); if (!r.ok) throw new Error(await r.text()); return r.json(); }
 const imgURL = (p, m) => `/img?max=${m}&path=${encodeURIComponent(p)}`;
@@ -155,8 +157,9 @@ const fmt = x => x == null ? "" : x.toFixed(2);
 const otherOf = (im, d) => cmpMap ? (cmpMap.get(im.path) || new Map()).get(bkey(d)) : null;
 
 function shownDets(im) {
-  const min = +$("#det").value, ok = $("#okOnly").checked;
-  return im.dets.filter(d => d.det >= min && (!ok || d.quality === "ok" || d.det_label !== "animal"));
+  const min = +$("#det").value, cmin = +$("#clsmin").value, ok = $("#okOnly").checked;
+  return im.dets.filter(d => d.det >= min && (d.det_label !== "animal" ||
+    ((!ok || d.quality === "ok") && (d.cls ?? 1) >= cmin)));
 }
 
 // ---- runs ----------------------------------------------------------------
@@ -179,7 +182,6 @@ async function loadRun() {
   cur = await getJSON(`/api/run?id=${$("#run").value}`);
   await loadCmp(false);
   labelSel.clear();
-  renderLabels();
   apply();
 }
 
@@ -199,7 +201,8 @@ async function loadCmp(re = true) {
 
 function renderLabels() {
   const c = new Map();
-  for (const im of cur.images) for (const l of new Set(im.dets.map(d => d.label || d.det_label))) c.set(l, (c.get(l) || 0) + 1);
+  for (const im of cur.images) for (const l of new Set(shownDets(im).map(d => d.label || d.det_label))) c.set(l, (c.get(l) || 0) + 1);
+  for (const l of labelSel) if (!c.has(l)) c.set(l, 0);
   const rows = [...c.entries()].sort((a, b) => b[1] - a[1]);
   $("#labels").innerHTML = rows.map(([l, n]) =>
     `<div data-l="${esc(l)}" class="${labelSel.has(l) ? "on" : ""}"><span>${esc(l)}</span><span class="n">${n}</span></div>`).join("");
@@ -224,6 +227,7 @@ function apply() {
   if (s === "clsl") view.sort((a, b) => top(a, d => d.cls ?? 2) - top(b, d => d.cls ?? 2));
   if (s === "n") view.sort((a, b) => shownDets(b).length - shownDets(a).length);
   page = 0;
+  renderLabels();
   render();
 }
 
@@ -249,7 +253,8 @@ function render() {
     const ds = shownDets(im);
     const head = ds.filter(d => d.det_label === "animal").sort((a, b) => b.det - a.det)[0] || ds[0];
     const o = head ? otherOf(im, head) : null;
-    const chip = head ? `<span class="chip ${boxClass(head, o)}">${esc(head.label || head.det_label)} ${fmt(head.cls)}` +
+    const chip = head ? `<span class="chip ${boxClass(head, o)}" title="label, classifier score; MD = detector score">` +
+      `${esc(head.label || head.det_label)} ${fmt(head.cls)} <span class="muted">MD ${fmt(head.det)}</span>` +
       (o ? ` | ${esc(o.label)}` : "") + (ds.length > 1 ? ` +${ds.length - 1}` : "") + `</span>`
       : (im.error ? `<span class="chip c-person">error</span>` : `<span class="muted">empty</span>`);
     return `<div class="card" data-i="${page * PAGE + i}"><div class="frame"><img loading="lazy" src="${imgURL(im.path, 480)}">` +
@@ -263,13 +268,15 @@ function openDetail(i) {
   di = i;
   const im = view[i], ds = shownDets(im);
   $("#dframe").innerHTML = `<img src="${imgURL(im.path, 1600)}">` + boxesHTML(im, ds, true);
-  const all = im.dets.slice().sort((a, b) => b.det - a.det);
+  const hiddenN = im.dets.length - ds.length;
+  const all = (showHidden ? im.dets : ds).slice().sort((a, b) => b.det - a.det);
   $("#dside").innerHTML =
     `<div style="display:flex;justify-content:space-between"><b>${i + 1} / ${view.length}</b>` +
     `<span class="muted"><kbd>&larr;</kbd><kbd>&rarr;</kbd> step <kbd>b</kbd> boxes <kbd>esc</kbd> close</span></div>` +
     `<p class="path">${esc(im.path)}<br>${im.size ? im.size.join(" x ") : ""}</p>` +
     (im.error ? `<p class="c-person">error: ${esc(im.error)}</p>` : "") +
-    (all.length ? "" : `<p class="muted">no detections</p>`) +
+    (all.length ? "" : `<p class="muted">no detections${hiddenN ? " passing filters" : ""}</p>`) +
+    (hiddenN ? `<p><a href="#" id="toggleHidden" class="muted">${showHidden ? "hide" : "show"} ${hiddenN} box(es) below filters</a></p>` : "") +
     all.map(d => {
       const o = otherOf(im, d), c = boxClass(d, o), hidden = !ds.includes(d);
       return `<div class="det ${c}" style="${hidden ? "opacity:.45" : ""}">` +
@@ -328,15 +335,17 @@ $("#run").onchange = loadRun;
 $("#cmp").onchange = () => loadCmp(true);
 for (const id of ["#okOnly", "#empty", "#people", "#disagree", "#sort"]) $(id).onchange = apply;
 let t; $("#q").oninput = () => { clearTimeout(t); t = setTimeout(apply, 200); };
+$("#clsmin").oninput = () => { $("#clsv").textContent = (+$("#clsmin").value).toFixed(2); clearTimeout(t); t = setTimeout(apply, 150); };
+$("#dside").onclick = e => { if (e.target.id === "toggleHidden") { e.preventDefault(); showHidden = !showHidden; openDetail(di); } };
 $("#det").oninput = () => { $("#detv").textContent = (+$("#det").value).toFixed(2); clearTimeout(t); t = setTimeout(apply, 150); };
 $("#labels").onclick = e => {
   const el = e.target.closest("[data-l]"); if (!el) return;
   const l = el.dataset.l;
   if (e.metaKey || e.ctrlKey || e.shiftKey) { labelSel.has(l) ? labelSel.delete(l) : labelSel.add(l); }
   else { const only = labelSel.size === 1 && labelSel.has(l); labelSel.clear(); if (!only) labelSel.add(l); }
-  renderLabels(); apply();
+  apply();
 };
-$("#clearLab").onclick = e => { e.preventDefault(); labelSel.clear(); renderLabels(); apply(); };
+$("#clearLab").onclick = e => { e.preventDefault(); labelSel.clear(); apply(); };
 $("#prev").onclick = () => { page--; render(); };
 $("#next").onclick = () => { page++; render(); };
 $("#grid").onclick = e => { const c = e.target.closest(".card"); if (c) openDetail(+c.dataset.i); };

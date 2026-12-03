@@ -120,6 +120,20 @@ class Vocab:
             return c, "exact"
         return None, "none"
 
+    def resolve_name(self, name: str) -> str | None:
+        """A ground-truth label written by a person (vocabulary label, prompt
+        common name, binomial or genus, any case) -> vocabulary label."""
+        n = (name or "").strip().lower()
+        if not n:
+            return None
+        if n in self.labels:
+            return n
+        for m in self.members:
+            if m.label.lower() == n or any(com.lower() == n for _, com in m.prompts):
+                return m.label
+        lab, rel = self.resolve_binomial(n)
+        return lab if lab and rel != "coarser" else None
+
     def pred_rank_name(self, lineage: dict | None, scientific: str | None = None) -> tuple[str, str] | None:
         """Deepest (rank, name) of a prediction, for ancestor checks."""
         lin = {k: ((lineage or {}).get(k) or "").strip().lower() for k in RANKS}

@@ -24,6 +24,20 @@ questions are answered:
   Use it with subsets fetched via --whole-sequences to soften the
   sequence-label-on-empty-frame noise.
 
+  Labels on both sides go through the same mapping: with --vocab the
+  ground truth is resolved to a vocabulary node too (by label, common name
+  or scientific name, any case), so "Mule Deer", "mule deer" and
+  "Odocoileus hemionus" all land on the node the predictions use. Images
+  whose labels list is empty (unreviewed `wytrap ingest` output) are
+  skipped unless --unlabelled empty.
+
+  --pred may be one run folder, or a folder holding several (a deploy
+  output/<camera>/ or the whole output/). Run folders with the same name
+  are one model: their records are pooled across cameras and each model
+  is scored on its own, into <out>/<model>/, followed by comparison.csv,
+  per_image_by_model.csv and confusion_matrices.png (one panel per model,
+  same rows and columns) in <out>.
+
 Usage:
     wytrap eval \\
         --labels /path/to/labels.json \\
@@ -32,7 +46,12 @@ Usage:
         [--det-threshold 0.50] [--agg max_score|vote] [--quality ok|all] \\
         [--sequence-level] [--no-merge] [--top-ks 1,3,5]
 
-Writes <out>/metrics.json, per_image.csv, confusion_matrix.csv/.png, eval.log.
+    wytrap eval --labels DATA/labels.json --pred DATA/output --vocab taxonomy/wyoming_vocab.csv
+
+Writes <out>/metrics.json, per_image.csv, confusion_matrix.csv/.png (rows:
+ground-truth classes; columns: the same classes, then the most frequent
+other predictions, roll-ups pooled as "rolled up", the rest as "other"),
+confusion_matrix_full.csv (every predicted label), eval.log.
 """
 
 from __future__ import annotations
@@ -71,17 +90,50 @@ def load_labels(path: Path) -> list[dict]:
     return d["images"]
 
 
-def load_predictions(pred_dir: Path) -> dict[str, dict]:
-    """Map the last two path components ('loc_x/file.jpg') -> record dict."""
-    jsonl = pred_dir / "all_records.jsonl"
+def find_runs(root: Path, max_depth: int) -> list[Path]:
+    """Run folders (holding all_records.jsonl) at most `max_depth` below root.
+    A run folder is not searched further; eval output folders are skipped."""
+    found: list[Path] = []
+
+    def walk(d: Path, depth: int) -> None:
+        if (d / "all_records.jsonl").is_file():
+            found.append(d)
+            return
+        if depth >= max_depth:
+            return
+        for s in sorted(p for p in d.iterdir() if p.is_dir()
+                        and not p.name.startswith((".", "eval")) and p.name not in ("images", "drawn")):
+            walk(s, depth + 1)
+
+    walk(root, 0)
+    return found
+
+
+def group_runs(runs: list[Path]) -> dict[str, list[Path]]:
+    """Run folders with the same name are the same model on different cameras
+    (deploy layout output/<camera>/<model>/): pool them."""
+    groups: dict[str, list[Path]] = defaultdict(list)
+    for r in runs:
+        groups[r.name].append(r)
+    return dict(sorted(groups.items()))
+
+
+def load_predictions(pred_dirs: Path | list[Path]) -> dict[str, dict]:
+    """Map the last two path components ('loc_x/file.jpg') -> record dict.
+    Several run folders (one model, several cameras) are pooled."""
+    dirs = [pred_dirs] if isinstance(pred_dirs, Path) else list(pred_dirs)
     recs: dict[str, dict] = {}
-    if jsonl.exists():
-        for line in jsonl.read_text().splitlines():
-            if line.strip():
-                d = json.loads(line)
-                recs[_key(d["image_path"])] = d
-        log.info("loaded %d records from %s", len(recs), jsonl)
+    if all((d / "all_records.jsonl").exists() for d in dirs):
+        for d in dirs:
+            jsonl = d / "all_records.jsonl"
+            n0 = len(recs)
+            for line in jsonl.read_text().splitlines():
+                if line.strip():
+                    r = json.loads(line)
+                    recs[_key(r["image_path"])] = r
+            log.info("loaded %d records from %s", len(recs) - n0, jsonl)
         return recs
+    pred_dir = dirs[0]
     n = 0
     for p in pred_dir.rglob("*.json"):
         if "eval" in p.parts or p.name in ("manifest.json", "labels.json"):
@@ -151,8 +203,31 @@ def rollup_consistent(pred: str | None, gt: str) -> bool:
     return VOCAB.is_ancestor(rank, name, gt)
 
 
+def gt_label(raw: str, merges: dict[str, str]) -> str:
+    """The ground-truth class, mapped the way predictions are: to a vocabulary
+    node when a vocab is loaded, else through the string merges. Case and
+    surrounding blanks never make two classes."""
+    raw = (raw or "").strip()
+    low = raw.lower()
+    if low in NEGATIVE_LABELS:
+        return low
+    if VOCAB is not None:
+        lab = VOCAB.resolve_name(raw)
+        if lab is None:
+            UNRESOLVED_GT[low] += 1
+            return low
+        return lab
+    return merges.get(raw, merges.get(low, low))
+
+
+UNRESOLVED_GT: Counter = Counter()
+
+
 def usable_boxes(rec: dict, quality: str) -> list[dict]:
-    dets = rec.get("detections") or []
+    """Boxes that may name the image: animal boxes the classifier labelled
+    (not person / vehicle passthroughs, not 'skipped'), quality-filtered."""
+    dets = [d for d in rec.get("detections") or []
+            if d.get("det_label", "animal") == "animal" and d.get("label") not in ("", "skipped")]
     if quality == "all":
         return dets
     return [d for d in dets if d.get("quality", "ok") == "ok"]
@@ -267,7 +342,7 @@ def evaluate(items: list[dict], args, merges: dict[str, str]) -> dict:
     }
     if not cls_items:
         log.warning("no animal images with detections at det>=%.2f", t)
-        return out, []
+        return out, [], {}, []
 
     topk_acc = {}
     for k in args.top_ks:
@@ -343,35 +418,154 @@ def _worst_quality(all_boxes: list[dict], t: float) -> str:
 # outputs
 # --------------------------------------------------------------------------
 
-def write_confusion(conf, classes, out_dir: Path) -> None:
-    with open(out_dir / "confusion_matrix.csv", "w", newline="") as f:
+ROLLED_UP, OTHER, OUTSIDE = "rolled up", "other", "outside vocabulary"
+
+
+def _column(pred: str) -> str:
+    return ROLLED_UP if pred and pred.endswith(" (coarser)") else (pred or OTHER)
+
+
+def gt_order(conf: dict[str, Counter], cls_items: list[dict]) -> list[str]:
+    """Ground-truth classes, most frequent first."""
+    support = Counter(it["gt"] for it in cls_items)
+    return [c for c, _ in support.most_common()]
+
+
+def display_matrix(conf: dict[str, Counter], rows: list[str], max_extra: int,
+                   cols: list[str] | None = None) -> tuple[list[str], list[list[int]]]:
+    """Rows: ground-truth classes. Columns: the same classes, then (unless
+    `cols` fixes them) the `max_extra` most frequent other predictions, with
+    every roll-up pooled as 'rolled up' and the remainder as 'other'."""
+    row_set = set(rows)
+    if cols is None:
+        extra: Counter = Counter()
+        for g in rows:
+            for pred, n in conf.get(g, {}).items():
+                if pred not in row_set:
+                    extra[_column(pred)] += n
+        keep = [c for c, _ in extra.most_common(max_extra)]
+        cols = rows + keep + ([OTHER] if len(extra) > len(keep) and OTHER not in keep else [])
+    col_set = set(cols)
+    m = []
+    for g in rows:
+        r = Counter()
+        for pred, n in conf.get(g, {}).items():
+            c = pred if pred in row_set else _column(pred)
+            r[c if c in col_set else OTHER] += n
+        m.append([r[c] for c in cols])
+    return cols, m
+
+
+def _plot_matrix(ax, rows, cols, m, title=None):
+    import numpy as np
+    a = np.array(m, dtype=float)
+    row = a.sum(axis=1, keepdims=True)
+    norm = np.divide(a, row, out=np.zeros_like(a), where=row > 0)
+    ax.imshow(norm, cmap="Blues", vmin=0, vmax=1)
+    ax.set_xticks(range(len(cols)), cols, rotation=90, fontsize=7)
+    ax.set_yticks(range(len(rows)), [f"{r} ({int(row[i, 0])})" for i, r in enumerate(rows)], fontsize=7)
+    ax.set_xlabel("predicted"); ax.set_ylabel("ground truth (n)")
+    # the boundary between ground-truth classes and other predictions
+    ax.axvline(len(rows) - 0.5, color="0.5", lw=0.8)
+    for i in range(len(rows)):
+        for j in range(len(cols)):
+            if a[i, j]:
+                ax.text(j, i, int(a[i, j]), ha="center", va="center", fontsize=6,
+                        color="white" if norm[i, j] > 0.5 else "black")
+    if title:
+        ax.set_title(title, fontsize=9)
+
+
+def write_confusion(conf, classes, cls_items, out_dir: Path, max_extra: int) -> None:
+    # every label, unpooled, for anyone who needs the raw counts
+    with open(out_dir / "confusion_matrix_full.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["gt \\ pred"] + classes)
         for g in classes:
             w.writerow([g] + [conf[g][p] for p in classes])
+    rows = gt_order(conf, cls_items)
+    cols, m = display_matrix(conf, rows, max_extra)
+    with open(out_dir / "confusion_matrix.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["gt \\ pred"] + cols)
+        for g, r in zip(rows, m):
+            w.writerow([g] + r)
     try:
-        import numpy as np
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        m = np.array([[conf[g][p] for p in classes] for g in classes], dtype=float)
-        row = m.sum(axis=1, keepdims=True)
-        norm = np.divide(m, row, out=np.zeros_like(m), where=row > 0)
-        fig, ax = plt.subplots(figsize=(max(6, 0.45 * len(classes)),) * 2)
-        ax.imshow(norm, cmap="Blues", vmin=0, vmax=1)
-        ax.set_xticks(range(len(classes)), classes, rotation=90, fontsize=7)
-        ax.set_yticks(range(len(classes)), classes, fontsize=7)
-        ax.set_xlabel("predicted"); ax.set_ylabel("ground truth")
-        for i in range(len(classes)):
-            for j in range(len(classes)):
-                if m[i, j]:
-                    ax.text(j, i, int(m[i, j]), ha="center", va="center", fontsize=6,
-                            color="white" if norm[i, j] > 0.5 else "black")
+        fig, ax = plt.subplots(figsize=(max(6, 0.45 * len(cols)), max(5, 0.45 * len(rows))))
+        _plot_matrix(ax, rows, cols, m, out_dir.name)
         fig.tight_layout()
         fig.savefig(out_dir / "confusion_matrix.png", dpi=150)
         plt.close(fig)
     except Exception as e:  # noqa: BLE001
         log.warning("confusion_matrix.png not written: %s", e)
+
+
+def write_comparison(results: dict[str, dict], out_dir: Path) -> None:
+    """One row per model, one wide per-image table, and every model's
+    confusion matrix on the same rows and columns side by side."""
+    with open(out_dir / "comparison.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["model", "n", "top1", "hier", "rollup", "outside", "top3",
+                    "det_best_f1", "det_best_threshold"])
+        log.info("\n%-48s %5s %6s %6s %7s %8s %6s", "model", "n", "top1", "hier",
+                 "rollup", "outside", "top3")
+        for name, r in results.items():
+            c = r["metrics"].get("classification", {})
+            acc, h = c.get("accuracy", {}), c.get("hierarchical", {})
+            best = max(r["metrics"]["detection"], key=lambda x: x["f1"])
+            row = [name, c.get("animal_images_with_detection", 0), acc.get("top1"),
+                   h.get("top1_or_consistent_rollup"), h.get("rollup_rate"),
+                   h.get("outside_vocabulary_rate"), acc.get("top3"),
+                   best["f1"], best["det_threshold"]]
+            w.writerow(row)
+            log.info("%-48s %5d %6.3f %6.3f %7.3f %8.3f %6.3f", name, row[1],
+                     *[x or 0.0 for x in row[2:7]])
+
+    keys = list(dict.fromkeys(k for r in results.values() for k in r["by_key"]))
+    with open(out_dir / "per_image_by_model.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["key", "gt"] + [f"{n}:{x}" for n in results for x in ("pred", "cls_score")]
+                   + ["n_models_correct"])
+        for k in keys:
+            its = [r["by_key"].get(k) for r in results.values()]
+            gt = next(it["gt"] for it in its if it)
+            w.writerow([k, gt] + [v for it in its for v in
+                                  ((it["pred"], round(it["cls_score"], 4)) if it else ("", ""))]
+                       + [sum(1 for it in its if it and it["pred"] == it["gt"])])
+
+    scored = {n: r for n, r in results.items() if r["conf"]}
+    if not scored:
+        return
+    support: Counter = Counter()
+    for r in scored.values():
+        for it in r["cls_items"]:
+            support[it["gt"]] += 1
+    rows = [c for c, _ in support.most_common()]
+    extra = set()
+    for r in scored.values():
+        for g in rows:
+            extra |= {_column(p) for p in r["conf"].get(g, {}) if p not in set(rows)}
+    cols = rows + [c for c in (ROLLED_UP, OUTSIDE) if c in extra] + \
+        ([OTHER] if extra - {ROLLED_UP, OUTSIDE} else [])
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        k = len(scored)
+        side = max(5, 0.4 * len(cols))
+        fig, axes = plt.subplots(1, k, figsize=(side * k, side), squeeze=False)
+        for ax, (name, r) in zip(axes[0], scored.items()):
+            _, m = display_matrix(r["conf"], rows, 0, cols=cols)
+            top1 = r["metrics"]["classification"]["accuracy"].get("top1", 0)
+            _plot_matrix(ax, rows, cols, m, f"{name}\ntop-1 {top1:.3f}")
+        fig.tight_layout()
+        fig.savefig(out_dir / "confusion_matrices.png", dpi=130)
+        plt.close(fig)
+    except Exception as e:  # noqa: BLE001
+        log.warning("confusion_matrices.png not written: %s", e)
 
 
 def write_per_image(items: list[dict], cls_by_key: dict[str, dict], t: float,
@@ -400,25 +594,32 @@ def write_per_image(items: list[dict], cls_by_key: dict[str, dict], t: float,
 # --------------------------------------------------------------------------
 
 def build_items(labels: list[dict], preds: dict[str, dict], merges: dict[str, str],
-                quality: str, sequence_level: bool) -> tuple[list[dict], int]:
-    items, missing = [], 0
+                quality: str, sequence_level: bool,
+                unlabelled: str = "skip") -> tuple[list[dict], int, int]:
+    items, missing, n_unlabelled = [], 0, 0
     for im in labels:
-        key = im["file_name"]
+        key = _key(im["file_name"])
         rec = preds.get(key)
         if rec is None:
             missing += 1
             continue
-        gt_raw = im["labels"][0] if im.get("labels") else "empty"
-        gt = merged(gt_raw, merges)
+        if im.get("labels"):
+            gt_raw = im["labels"][0]
+        elif unlabelled == "skip":
+            n_unlabelled += 1
+            continue
+        else:
+            gt_raw = "empty"
+        gt = gt_label(gt_raw, merges)
         items.append({
             "key": key, "seq_id": im.get("seq_id", key), "location": im.get("location", "?"),
             "hour": hour_bucket(im.get("datetime")),
-            "gt": gt, "is_animal": gt_raw not in NEGATIVE_LABELS,
+            "gt": gt, "is_animal": gt not in NEGATIVE_LABELS,
             "boxes": usable_boxes(rec, quality),
             "all_boxes": rec.get("detections") or [],
         })
     if not sequence_level:
-        return items, missing
+        return items, missing, n_unlabelled
     groups: dict[str, list[dict]] = defaultdict(list)
     for it in items:
         groups[it["seq_id"]].append(it)
@@ -430,13 +631,17 @@ def build_items(labels: list[dict], preds: dict[str, dict], merges: dict[str, st
             "boxes": [b for f in frames for b in f["boxes"]],
             "all_boxes": [b for f in frames for b in f["all_boxes"]],
         })
-    return seq_items, missing
+    return seq_items, missing, n_unlabelled
 
 
 def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--labels", required=True)
-    ap.add_argument("--pred", required=True)
+    ap.add_argument("--pred", required=True,
+                    help="a run folder, or a folder of run folders (deploy output/ or "
+                         "output/<camera>/): every model is scored separately")
     ap.add_argument("--out", default=None, help="default: <pred>/eval")
+    ap.add_argument("--depth", type=int, default=3,
+                    help="how far below --pred to look for run folders (default 3)")
     ap.add_argument("--det-threshold", type=float, default=0.50,
                     help="det_score floor for the classification section")
     ap.add_argument("--det-sweep", default=",".join(map(str, DEFAULT_DET_SWEEP)))
@@ -448,7 +653,13 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--no-merge", action="store_true")
     ap.add_argument("--vocab", default=None,
                     help="taxon-node vocabulary CSV (taxonomy/idaho_vocab.csv); predictions "
-                         "resolve by lineage / scientific name instead of string merges")
+                         "and ground truth resolve to its nodes instead of string merges")
+    ap.add_argument("--unlabelled", choices=["skip", "empty"], default="skip",
+                    help="images whose labels list is empty: skip them (default; unreviewed "
+                         "ingest output) or score them as empty")
+    ap.add_argument("--cm-extra", type=int, default=8,
+                    help="non-ground-truth prediction columns kept in confusion_matrix.csv/.png "
+                         "before the rest are pooled as 'other' (default 8)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -456,6 +667,52 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     add_arguments(ap)
     return run(ap.parse_args(argv))
+
+
+def evaluate_model(name: str, dirs: list[Path], labels: list[dict], args, merges,
+                   out_dir: Path) -> dict:
+    """Score one model (its run folders pooled) into out_dir."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fh = logging.FileHandler(out_dir / "eval.log", mode="w")
+    logging.getLogger().addHandler(fh)
+    try:
+        RELATION_COUNTS.clear()
+        UNRESOLVED_GT.clear()
+        log.info("===== %s =====", name)
+        for d in dirs:
+            log.info("run folder: %s", d)
+        preds = load_predictions(dirs)
+        items, missing, n_unl = build_items(labels, preds, merges, args.quality,
+                                            args.sequence_level, args.unlabelled)
+        unit = "sequences" if args.sequence_level else "images"
+        log.info("%d labelled images, %d without predictions, %d unlabelled (skipped), "
+                 "%d %s evaluated", len(labels), missing, n_unl, len(items), unit)
+        log.info("gt distribution: %s", dict(Counter(it["gt"] for it in items).most_common()))
+        if UNRESOLVED_GT:
+            log.warning("ground-truth labels not in the vocabulary (kept as written, every "
+                        "prediction for them counts as wrong): %s", dict(UNRESOLVED_GT))
+        metrics, cls_items, conf, classes = evaluate(items, args, merges)
+        metrics["config"] = {k: v for k, v in vars(args).items() if not callable(v)}
+        metrics["model"] = name
+        metrics["run_folders"] = [str(d) for d in dirs]
+        if VOCAB is not None:
+            metrics["vocab_resolution"] = dict(RELATION_COUNTS)
+            metrics["gt_outside_vocabulary"] = dict(UNRESOLVED_GT)
+            log.info("prediction relation to vocabulary nodes: %s", dict(RELATION_COUNTS))
+        metrics["n_labelled"] = len(labels)
+        metrics["n_missing_predictions"] = missing
+        metrics["n_unlabelled_skipped"] = n_unl
+        metrics["unit"] = unit
+        (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
+        write_per_image(items, {c["key"]: c for c in cls_items}, args.det_threshold, out_dir)
+        if conf:
+            write_confusion(conf, classes, cls_items, out_dir, args.cm_extra)
+        log.info("wrote %s", out_dir)
+        return {"metrics": metrics, "cls_items": cls_items, "conf": conf,
+                "by_key": {c["key"]: c for c in cls_items}}
+    finally:
+        logging.getLogger().removeHandler(fh)
+        fh.close()
 
 
 def run(args: argparse.Namespace) -> int:
@@ -467,8 +724,7 @@ def run(args: argparse.Namespace) -> int:
     out_dir = Path(args.out) if args.out else pred_dir / "eval"
     out_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(message)s",
-                        handlers=[logging.StreamHandler(sys.stdout),
-                                  logging.FileHandler(out_dir / "eval.log", mode="w")])
+                        handlers=[logging.StreamHandler(sys.stdout)])
     merges = {} if args.no_merge else IDAHO_EVAL_MERGES
     global VOCAB
     if args.vocab:
@@ -477,27 +733,19 @@ def run(args: argparse.Namespace) -> int:
                  len(VOCAB.labels), len(VOCAB.members))
 
     labels = load_labels(Path(args.labels))
-    preds = load_predictions(pred_dir)
-    items, missing = build_items(labels, preds, merges, args.quality, args.sequence_level)
-    unit = "sequences" if args.sequence_level else "images"
-    log.info("%d labelled images, %d without predictions, %d %s evaluated",
-             len(labels), missing, len(items), unit)
-    log.info("gt distribution: %s", dict(Counter(it["gt"] for it in items).most_common()))
+    runs = find_runs(pred_dir, args.depth)
+    if not runs or runs == [pred_dir]:
+        # one run (or per-image JSONs only): the original single-model layout
+        evaluate_model(pred_dir.name, [pred_dir], labels, args, merges, out_dir)
+        return 0
 
-    result = evaluate(items, args, merges)
-    metrics, cls_items = result[0], result[1]
-    metrics["config"] = {k: v for k, v in vars(args).items() if not callable(v)}
-    if VOCAB is not None:
-        metrics["vocab_resolution"] = dict(RELATION_COUNTS)
-        log.info("prediction relation to vocabulary nodes: %s", dict(RELATION_COUNTS))
-    metrics["n_labelled"] = len(labels)
-    metrics["n_missing_predictions"] = missing
-    metrics["unit"] = unit
-    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
-    write_per_image(items, {c["key"]: c for c in cls_items}, args.det_threshold, out_dir)
-    if len(result) == 4:
-        write_confusion(result[2], result[3], out_dir)
-    log.info("wrote %s", out_dir)
+    groups = group_runs(runs)
+    log.info("%d run folders under %s -> %d models: %s", len(runs), pred_dir, len(groups),
+             ", ".join(f"{n} ({len(d)})" for n, d in groups.items()))
+    results = {name: evaluate_model(name, dirs, labels, args, merges, out_dir / name)
+               for name, dirs in groups.items()}
+    write_comparison(results, out_dir)
+    log.info("wrote %s/comparison.csv, per_image_by_model.csv, confusion_matrices.png", out_dir)
     return 0
 
 
