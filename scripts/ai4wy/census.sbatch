@@ -78,4 +78,12 @@ wytrap census --out "$OUT/census${CAMERAS:+-$CAMERAS}" --vocab "$VOCAB" \
 # that has a merged/ folder (all of them, if deploy_cameras.sh ran this)
 echo "===== combined tables ====="
 wytrap merge --combine "$OUT"
+
+# ---- score every model against the review labels, when there are any
+if [[ -f "$DATA_DIR/labels.json" ]]; then
+    echo "===== eval ====="
+    wytrap eval --labels "$DATA_DIR/labels.json" --pred "$OUT" --vocab "$VOCAB" \
+        | { grep -v "^loaded \|^run folder: " || true; } \
+        || echo "[census] eval skipped (see above)"
+fi
 echo "[census] done"

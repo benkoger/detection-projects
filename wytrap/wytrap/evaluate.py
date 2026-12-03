@@ -573,7 +573,7 @@ def write_confusion(conf, classes, cls_items, out_dir: Path, max_extra: int) -> 
         log.warning("confusion_matrix.png not written: %s", e)
 
 
-def write_comparison(results: dict[str, dict], out_dir: Path) -> None:
+def write_comparison(results: dict[str, dict], out_dir: Path, max_extra: int = 8) -> None:
     """One row per model, one wide per-image table, and every model's
     confusion matrix on the same rows and columns side by side."""
     with open(out_dir / "comparison.csv", "w", newline="") as f:
@@ -614,12 +614,17 @@ def write_comparison(results: dict[str, dict], out_dir: Path) -> None:
         for it in r["cls_items"]:
             support[it["gt"]] += 1
     rows = [c for c, _ in support.most_common()]
-    extra = set()
+    # the most frequent wrong labels over all models get their own column
+    # (dog -> gray wolf must show), the rest are pooled as "other"
+    extra: Counter = Counter()
     for r in scored.values():
         for g in rows:
-            extra |= {_column(p) for p in r["conf"].get(g, {}) if p not in set(rows)}
-    cols = rows + [c for c in (ROLLED_UP, OUTSIDE) if c in extra] + \
-        ([OTHER] if extra - {ROLLED_UP, OUTSIDE} else [])
+            for p, n in r["conf"].get(g, {}).items():
+                if p not in set(rows):
+                    extra[_column(p)] += n
+    named = [c for c, _ in extra.most_common() if c not in (ROLLED_UP, OUTSIDE, OTHER)][:max_extra]
+    cols = rows + named + [c for c in (ROLLED_UP, OUTSIDE) if c in extra] + \
+        ([OTHER] if set(extra) - set(named) - {ROLLED_UP, OUTSIDE} else [])
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -851,7 +856,7 @@ def run(args: argparse.Namespace) -> int:
              ", ".join(f"{n} ({len(d)})" for n, d in groups.items()))
     results = {name: evaluate_model(name, dirs, labels, args, merges, out_dir / name)
                for name, dirs in groups.items()}
-    write_comparison(results, out_dir)
+    write_comparison(results, out_dir, args.cm_extra)
     log.info("wrote %s/comparison.csv, per_image_by_model.csv, confusion_matrices.png", out_dir)
     return 0
 
