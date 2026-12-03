@@ -76,6 +76,30 @@ NEGATIVE_LABELS = {
     "empty", "human", "vehicle",
     "snow on lens", "foggy lens", "vegetation obstruction", "malfunction",
     "misdirected", "foggy weather", "lens obscured", "sun", "tilted",
+    # deployment reviews
+    "person", "people", "car", "truck", "semi", "atv", "motorcycle", "bicycle",
+}
+# Labels that say the reviewer could not tell: such images are left out.
+EXCLUDE_LABELS = {"uncertain", "unknown", "unidentified", "unidentifiable", "unsure"}
+
+# Words reviewers use that are not vocabulary labels. Each maps to the
+# vocabulary labels it may mean: one label renames the ground truth; several
+# make it a group, and a prediction of any member counts as correct (the
+# reviewer did not say which). A "rank:name" entry stands for every label
+# inside that taxon. Entries naming labels the loaded vocabulary lacks are
+# dropped. Extend or override with --gt-aliases.
+DEFAULT_GT_ALIASES: dict[str, list[str]] = {
+    "sheep": ["domestic sheep", "bighorn sheep"],
+    "cattle": ["domestic cattle"], "cow": ["domestic cattle"],
+    "dog": ["domestic dog"],
+    "cat": ["domestic cat"], "house cat": ["domestic cat"],
+    "goat": ["domestic goat", "mountain goat"],
+    "deer": ["genus:odocoileus"],
+    "rabbit": ["family:leporidae"], "hare": ["family:leporidae"],
+    "magpie": ["corvid"], "crow": ["corvid"], "raven": ["corvid"],
+    "porcupine": ["north american porcupine"],
+    "badger": ["american badger"],
+    "bird": ["class:aves"],
 }
 DEFAULT_DET_SWEEP = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95]
 DEFAULT_CLS_SWEEP = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
@@ -200,27 +224,64 @@ def rollup_consistent(pred: str | None, gt: str) -> bool:
     if VOCAB is None or not pred or not pred.endswith(" (coarser)"):
         return False
     rank, _, name = pred[:-len(" (coarser)")].partition(":")
-    return VOCAB.is_ancestor(rank, name, gt)
+    return all(VOCAB.is_ancestor(rank, name, g) for g in GT_GROUPS.get(gt, [gt]))
 
 
 def gt_label(raw: str, merges: dict[str, str]) -> str:
     """The ground-truth class, mapped the way predictions are: to a vocabulary
-    node when a vocab is loaded, else through the string merges. Case and
-    surrounding blanks never make two classes."""
+    node when a vocab is loaded (directly, or through an alias), else through
+    the string merges. Case, hyphens and blanks never make two classes."""
     raw = (raw or "").strip()
-    low = raw.lower()
-    if low in NEGATIVE_LABELS:
+    low = " ".join(raw.lower().split())
+    if low in NEGATIVE_LABELS or low in EXCLUDE_LABELS:
         return low
     if VOCAB is not None:
         lab = VOCAB.resolve_name(raw)
-        if lab is None:
-            UNRESOLVED_GT[low] += 1
-            return low
-        return lab
+        if lab is not None:
+            return lab
+        if low in GT_GROUPS:
+            members = GT_GROUPS[low]
+            return members[0] if len(members) == 1 else low
+        UNRESOLVED_GT[low] += 1
+        return low
     return merges.get(raw, merges.get(low, low))
 
 
 UNRESOLVED_GT: Counter = Counter()
+GT_GROUPS: dict[str, list[str]] = {}     # reviewer word -> vocabulary labels it covers
+
+
+def build_gt_groups(aliases: dict[str, list[str]]) -> dict[str, list[str]]:
+    groups = {}
+    for word, targets in aliases.items():
+        labs: list[str] = []
+        for t in targets:
+            rank, sep, name = t.partition(":")
+            if sep and rank in ("class", "order", "family", "genus", "species"):
+                labs += VOCAB.labels_under(rank, name)
+            elif VOCAB.resolve_name(t):
+                labs.append(VOCAB.resolve_name(t))
+        labs = list(dict.fromkeys(labs))
+        if labs:
+            groups[" ".join(word.lower().split())] = labs
+    return groups
+
+
+def credit_group(gt: str, label: str | None) -> str | None:
+    """A prediction inside the ground truth's group is scored as the group:
+    a member label, or a roll-up to a taxon all of whose labels are members
+    ('genus:lepus (coarser)' for a reviewer's 'rabbit')."""
+    group = GT_GROUPS.get(gt)
+    if not label or not group or len(group) < 2:
+        return label
+    if label in group:
+        return gt
+    if label.endswith(" (coarser)"):
+        rank, _, name = label[:-len(" (coarser)")].partition(":")
+        under = VOCAB.labels_under(rank, name)
+        if under and set(under) <= set(group):
+            return gt
+    return label
 
 
 def usable_boxes(rec: dict, quality: str) -> list[dict]:
@@ -292,7 +353,8 @@ def evaluate(items: list[dict], args, merges: dict[str, str]) -> dict:
         for it in items:
             # Presence/absence: any box counts, whatever its quality tag. A
             # truncated or low-pixel animal is still an animal in the frame.
-            has = any(b["det_score"] >= t for b in it["all_boxes"])
+            has = any(b["det_score"] >= t for b in it["all_boxes"]
+                      if b.get("det_label", "animal") == "animal")
             if it["is_animal"]:
                 tp += has
                 fn += not has
@@ -332,7 +394,10 @@ def evaluate(items: list[dict], args, merges: dict[str, str]) -> dict:
         if not boxes:
             continue
         top1, score, topk = image_prediction(boxes, args.agg, merges, max(args.top_ks))
-        cls_items.append({**it, "pred": top1, "cls_score": score, "topk": topk,
+        raw_pred = top1
+        top1 = credit_group(it["gt"], top1)
+        topk = list(dict.fromkeys(credit_group(it["gt"], k) for k in topk))
+        cls_items.append({**it, "pred": top1, "raw_pred": raw_pred, "cls_score": score, "topk": topk,
                           "n_boxes": len(boxes),
                           "worst_quality": _worst_quality(it["all_boxes"], t)})
     n_animal = sum(it["is_animal"] for it in items)
@@ -574,7 +639,7 @@ def write_per_image(items: list[dict], cls_by_key: dict[str, dict], t: float,
         w = csv.writer(f)
         w.writerow(["key", "seq_id", "location", "hour", "gt", "is_animal",
                     "n_boxes_at_t", "max_det_score", "n_boxes_any_quality", "pred", "cls_score",
-                    "topk", "correct"])
+                    "topk", "correct", "pred_label"])
         for it in items:
             boxes = [b for b in it["boxes"] if b["det_score"] >= t]
             c = cls_by_key.get(it["key"])
@@ -586,6 +651,7 @@ def write_per_image(items: list[dict], cls_by_key: dict[str, dict], t: float,
                 c["pred"] if c else "", round(c["cls_score"], 4) if c else "",
                 "|".join(c["topk"]) if c else "",
                 int(c["gt"] == c["pred"]) if c else "",
+                c["raw_pred"] if c else "",
             ])
 
 
@@ -597,6 +663,7 @@ def build_items(labels: list[dict], preds: dict[str, dict], merges: dict[str, st
                 quality: str, sequence_level: bool,
                 unlabelled: str = "skip") -> tuple[list[dict], int, int]:
     items, missing, n_unlabelled = [], 0, 0
+    n_excluded = Counter()
     for im in labels:
         key = _key(im["file_name"])
         rec = preds.get(key)
@@ -611,6 +678,9 @@ def build_items(labels: list[dict], preds: dict[str, dict], merges: dict[str, st
         else:
             gt_raw = "empty"
         gt = gt_label(gt_raw, merges)
+        if gt in EXCLUDE_LABELS:
+            n_excluded[gt] += 1
+            continue
         items.append({
             "key": key, "seq_id": im.get("seq_id", key), "location": im.get("location", "?"),
             "hour": hour_bucket(im.get("datetime")),
@@ -618,6 +688,8 @@ def build_items(labels: list[dict], preds: dict[str, dict], merges: dict[str, st
             "boxes": usable_boxes(rec, quality),
             "all_boxes": rec.get("detections") or [],
         })
+    if n_excluded:
+        log.info("left out, reviewer unsure: %s", dict(n_excluded))
     if not sequence_level:
         return items, missing, n_unlabelled
     groups: dict[str, list[dict]] = defaultdict(list)
@@ -654,6 +726,10 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--vocab", default=None,
                     help="taxon-node vocabulary CSV (taxonomy/idaho_vocab.csv); predictions "
                          "and ground truth resolve to its nodes instead of string merges")
+    ap.add_argument("--gt-aliases", default=None, metavar="JSON",
+                    help='{"reviewer word": ["vocab label" | "rank:taxon", ...]} added to the '
+                         'built-in aliases (sheep, cattle, dog, rabbit, bird, ...); several '
+                         'labels make a group in which any member counts as correct')
     ap.add_argument("--unlabelled", choices=["skip", "empty"], default="skip",
                     help="images whose labels list is empty: skip them (default; unreviewed "
                          "ingest output) or score them as empty")
@@ -731,9 +807,35 @@ def run(args: argparse.Namespace) -> int:
         VOCAB = Vocab.load(args.vocab)
         log.info("vocabulary: %s (%d labels, %d member taxa)", args.vocab,
                  len(VOCAB.labels), len(VOCAB.members))
+        aliases = dict(DEFAULT_GT_ALIASES)
+        if args.gt_aliases:
+            aliases.update(json.loads(Path(args.gt_aliases).read_text()))
+        GT_GROUPS.clear()
+        GT_GROUPS.update(build_gt_groups(aliases))
+        log.info("ground-truth aliases: %s", "; ".join(
+            f"{w} -> {', '.join(l) if len(l) < 6 else f'{len(l)} labels'}" for w, l in GT_GROUPS.items()))
 
     labels = load_labels(Path(args.labels))
+    n_labelled = sum(1 for im in labels if im.get("labels"))
+    if not n_labelled and args.unlabelled == "skip":
+        log.error("%s: none of its %d images has a label (an unreviewed `wytrap ingest` "
+                  "template?). Fill in 'labels' from a review first, or pass a reviewed "
+                  "labels file; there is nothing to score.", args.labels, len(labels))
+        return 2
+    log.info("%d of %d images in %s carry a label", n_labelled, len(labels), args.labels)
     runs = find_runs(pred_dir, args.depth)
+    # Labels and predictions must describe the same images (an October
+    # labels file against a December output matches nothing).
+    sample_runs = runs[:1] or [pred_dir]
+    probe = load_predictions(sample_runs) if runs else {}
+    if runs and not any(_key(im["file_name"]) in probe for im in labels):
+        others = [d for d in runs if d.name == runs[0].name]
+        probe = load_predictions(others)
+        if not any(_key(im["file_name"]) in probe for im in labels):
+            log.error("no image in %s has a prediction under %s: are they the same data set? "
+                      "labels name e.g. %s; predictions name e.g. %s", args.labels, pred_dir,
+                      [_key(im["file_name"]) for im in labels[:2]], list(probe)[:2])
+            return 2
     if not runs or runs == [pred_dir]:
         # one run (or per-image JSONs only): the original single-model layout
         evaluate_model(pred_dir.name, [pred_dir], labels, args, merges, out_dir)

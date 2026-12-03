@@ -123,16 +123,27 @@ class Vocab:
     def resolve_name(self, name: str) -> str | None:
         """A ground-truth label written by a person (vocabulary label, prompt
         common name, binomial or genus, any case) -> vocabulary label."""
-        n = (name or "").strip().lower()
+        def norm(x: str) -> str:            # "white tailed deer" == "White-tailed deer"
+            return " ".join((x or "").lower().replace("-", " ").split())
+        n = norm(name)
         if not n:
             return None
-        if n in self.labels:
-            return n
         for m in self.members:
-            if m.label.lower() == n or any(com.lower() == n for _, com in m.prompts):
+            if norm(m.label) == n or any(norm(com) == n for _, com in m.prompts):
                 return m.label
         lab, rel = self.resolve_binomial(n)
         return lab if lab and rel != "coarser" else None
+
+    def labels_under(self, rank: str, name: str) -> list[str]:
+        """Labels whose every member lies inside taxon (rank, name), e.g.
+        ('family', 'leporidae') -> every rabbit and hare label."""
+        name = name.strip().lower()
+        out = []
+        for lab in self.labels:
+            ms = [m for m in self.members if m.label == lab]
+            if ms and all(m.lineage.get(rank) == name for m in ms):
+                out.append(lab)
+        return out
 
     def pred_rank_name(self, lineage: dict | None, scientific: str | None = None) -> tuple[str, str] | None:
         """Deepest (rank, name) of a prediction, for ancestor checks."""
@@ -196,6 +207,24 @@ class Vocab:
             info[code] = (n, lab, rel)
         has_listed = {lab for n, lab, _ in info.values() if n["species"] in self.binomial_index}
         keep = set()
+        # A class coarser than the nodes it spans ("Odocoileus spp." against
+        # mule deer + white-tailed deer nodes) is the model's only way to name
+        # them when it has no finer class for any of them: keep it, or every
+        # deer is forced onto elk or coyote. Its predictions resolve as roll-ups.
+        covered = {lab for _, lab, _ in info.values()}
+        for code, lin in lineages.items():
+            if code in info:
+                continue
+            n = {k: (lin.get(k) or "").strip().lower() for k in RANKS}
+            if n["species"] and n["genus"] and " " not in n["species"]:
+                n["species"] = f"{n['genus']} {n['species']}"
+            lab, rel = self.resolve_lineage(n)
+            rn = self.pred_rank_name(n)
+            if rel != "coarser" or rn is None:
+                continue
+            under = self.labels_under(*rn)
+            if under and not set(under) & covered:
+                keep.add(code)
         for code, (n, lab, rel) in info.items():
             if n["species"]:
                 if n["species"] in self.binomial_index or lab not in has_listed:
