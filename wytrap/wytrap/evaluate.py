@@ -125,8 +125,13 @@ def find_runs(root: Path, max_depth: int) -> list[Path]:
             return
         if depth >= max_depth:
             return
-        for s in sorted(p for p in d.iterdir() if p.is_dir()
-                        and not p.name.startswith((".", "eval")) and p.name not in ("images", "drawn")):
+        try:      # a folder can vanish mid-scan (a job rewriting it, a flaky mount)
+            subdirs = sorted(p for p in d.iterdir() if p.is_dir()
+                             and not p.name.startswith((".", "eval")) and p.name not in ("images", "drawn"))
+        except OSError as e:
+            log.warning("skip %s: %s", d, e)
+            return
+        for s in subdirs:
             walk(s, depth + 1)
 
     walk(root, 0)

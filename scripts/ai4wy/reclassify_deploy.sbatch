@@ -12,7 +12,11 @@
 # Env-vars:
 #   DATA_DIR    deploy data folder: output/<camera>/ from deploy_cameras.sh  [required]
 #   MODELS      which classifiers to re-run: "addax", "speciesnet" or both
-#               (default "addax")
+#               (default "addax"); "none" re-runs nothing and only evaluates
+#   RUN_TAG     appended to every folder this job writes (default "maskfix"):
+#               output/<camera>/addax-...-mdv1000-redwood-maskfix/. Earlier runs
+#               are never overwritten, and the eval scores old and new side by
+#               side. Empty RUN_TAG= writes over the original folders.
 #   VOCAB       default taxonomy/wyoming_vocab.csv
 #   DETECTOR    only used to find the folder names (default MDV1000-redwood)
 #   ZOO         AddaxAI model(s), default Addax-Data-Science/WUSA-SDZWA-v1
@@ -43,12 +47,14 @@ VOCAB="${VOCAB:-taxonomy/wyoming_vocab.csv}"
 DETECTOR="${DETECTOR:-MDV1000-redwood}"
 ZOO="${ZOO:-Addax-Data-Science/WUSA-SDZWA-v1}"
 ADMIN1="${ADMIN1:-WY}"
+RUN_TAG="${RUN_TAG-maskfix}"
+SUFFIX="${RUN_TAG:+-$RUN_TAG}"
 VTAG=$(basename "$VOCAB" .csv)
 DTAG=$(echo "$DETECTOR" | tr '[:upper:]' '[:lower:]')
 
 source "$VENV/bin/activate"
 cd "$SLURM_SUBMIT_DIR"
-echo "node: $(hostname)  data: $DATA_DIR  models: $MODELS  vocab: $VOCAB"
+echo "node: $(hostname)  data: $DATA_DIR  models: $MODELS  vocab: $VOCAB  run tag: ${RUN_TAG:-<none: overwrite>}"
 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
 
 N=0
@@ -63,22 +69,23 @@ for CAM in "$DATA_DIR"/output/*/; do
     N=$((N + 1))
     for MODEL in $MODELS; do
         case "$MODEL" in
+          none) ;;
           addax)
             for M in $ZOO; do
                 T=$(basename "$M" | tr '[:upper:]' '[:lower:]')
                 echo "===== $(basename "$CAM"): $M ====="
-                wytrap classify --records "$BOXES" --output "$CAM/addax-$T-$VTAG-$DTAG" \
+                wytrap classify --records "$BOXES" --output "$CAM/addax-$T-$VTAG-$DTAG$SUFFIX" \
                     --classifier addax --model "$M" --vocab "$VOCAB" --device cuda
             done ;;
           speciesnet)
             echo "===== $(basename "$CAM"): SpeciesNet + roll-up + geofence ====="
-            wytrap classify --records "$BOXES" --output "$CAM/speciesnet-ens-$VTAG-$DTAG" \
+            wytrap classify --records "$BOXES" --output "$CAM/speciesnet-ens-$VTAG-$DTAG$SUFFIX" \
                 --classifier speciesnet-ensemble --vocab "$VOCAB" --admin1 "$ADMIN1" --device cuda ;;
-          *) echo "unknown model '$MODEL' (addax | speciesnet)"; exit 2 ;;
+          *) echo "unknown model '$MODEL' (addax | speciesnet | none)"; exit 2 ;;
         esac
     done
 done
-echo "[reclassify] $N camera folder(s) re-labelled"
+echo "[reclassify] $N camera folder(s) with boxes; re-ran: $MODELS"
 
 if [[ "${EVAL:-1}" == "1" && -f "$DATA_DIR/labels.json" ]]; then
     echo "===== eval: every model, all cameras pooled ====="
