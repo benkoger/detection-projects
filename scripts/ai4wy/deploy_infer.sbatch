@@ -23,11 +23,21 @@
 #   BOXES_FROM    all_records.jsonl of an earlier run on the same images: reuse
 #                 its MegaDetector boxes and only re-run the classifiers (the
 #                 cheap way to try a revised vocabulary)
+#   BOXES_ROOT    the output folder of an earlier deploy (DATA_DIR/output): each
+#                 camera reuses its own boxes from BOXES_ROOT/<camera>/bioclip-*/
+#                 (what deploy_cameras.sh passes for a re-run of every camera)
 #   PROMPT_BIAS   BioCLIP prior-correction file; default: the one estimated
 #                 on Idaho. "none" disables; "self" re-estimates on this folder
 #                 (needs several camera sub-folders to be meaningful).
 #   ZOO           default Addax-Data-Science/WUSA-SDZWA-v1
 #   ADMIN1        geofence state for the SpeciesNet ensemble (default WY)
+#
+# Folder names carry the options that change a classifier's output:
+#   bioclip-<vocab>-<detector>-<bias>  bias = idahobias (the default file),
+#                                      nobias (none, or self before -calib),
+#                                      bias-<folder of the file> (any other file)
+#   speciesnet-ens-<vocab>-<detector>-geo<state>
+#   addax-<model>-<vocab>-<detector>
 #   DRAW_PER_LABEL after the merge, draw boxes and labels onto the N most confident
 #                 images per headline label into OUT_ROOT/drawn (default 0: off)
 #SBATCH --job-name=wytrap-deploy
@@ -62,9 +72,22 @@ DETECTOR="${DETECTOR:-MDV1000-redwood}"
 DET_THRESHOLD="${DET_THRESHOLD:-0.20}"
 ZOO="${ZOO:-Addax-Data-Science/WUSA-SDZWA-v1}"
 ADMIN1="${ADMIN1:-WY}"
-PROMPT_BIAS="${PROMPT_BIAS:-/project/uwyo-0007/data/idaho-100pc/output-bioclip-idaho_vocab-mdv1000-redwood-calib/prompt_bias.json}"
+IDAHO_BIAS=/project/uwyo-0007/data/idaho-100pc/output-bioclip-idaho_vocab-mdv1000-redwood-calib/prompt_bias.json
+PROMPT_BIAS="${PROMPT_BIAS:-$IDAHO_BIAS}"
 VTAG=$(basename "$VOCAB" .csv)
 DTAG=$(echo "$DETECTOR" | tr '[:upper:]' '[:lower:]')
+case "$PROMPT_BIAS" in
+    none|self)     BIAS_TAG=nobias ;;
+    "$IDAHO_BIAS") BIAS_TAG=idahobias ;;
+    *)             BIAS_TAG="bias-$(basename "$(dirname "$PROMPT_BIAS")")" ;;
+esac
+GEO_TAG="geo$(echo "$ADMIN1" | tr '[:upper:]' '[:lower:]')"
+if [[ -z "${BOXES_FROM:-}" && -n "${BOXES_ROOT:-}" ]]; then
+    # the BioCLIP folder that holds the boxes, old name (no option tags) or new
+    BOXES_FROM=$(ls "$BOXES_ROOT/$NAME"/bioclip-"$VTAG-$DTAG"*/all_records.jsonl 2>/dev/null \
+                 | grep -v -- '-calib/' | head -1 || true)
+    [[ -n "$BOXES_FROM" ]] || { echo "no bioclip-$VTAG-$DTAG* boxes under $BOXES_ROOT/$NAME"; exit 2; }
+fi
 
 source "$VENV/bin/activate"
 cd "$SLURM_SUBMIT_DIR"
@@ -73,7 +96,7 @@ echo "node: $(hostname)  images: $IMAGES  out: $OUT_ROOT  vocab: $VOCAB  detecto
 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
 
 echo "===== MegaDetector ($DETECTOR) + BioCLIP 2 ====="
-OUT_BC="$OUT_ROOT/bioclip-$VTAG-$DTAG"
+OUT_BC="$OUT_ROOT/bioclip-$VTAG-$DTAG-$BIAS_TAG"
 BIAS_ARGS=()
 if [[ "$PROMPT_BIAS" != "none" && "$PROMPT_BIAS" != "self" ]]; then
     [[ -f "$PROMPT_BIAS" ]] || { echo "PROMPT_BIAS file not found: $PROMPT_BIAS"; exit 2; }
@@ -83,10 +106,10 @@ if [[ -n "${BOXES_FROM:-}" ]]; then
     [[ -f "$BOXES_FROM" ]] || { echo "BOXES_FROM not found: $BOXES_FROM"; exit 2; }
     echo "reusing boxes from $BOXES_FROM (no detection pass)"
     wytrap classify --records "$BOXES_FROM" --output "$OUT_BC" --classifier bioclip \
-        --vocab "$VOCAB" --device cuda "${BIAS_ARGS[@]}"
+        --vocab "$VOCAB" --device cuda ${BIAS_ARGS[@]+"${BIAS_ARGS[@]}"}
 else
     wytrap detect --input "$IMAGES" --output "$OUT_BC" --classifier bioclip --vocab "$VOCAB" \
-        --detector "$DETECTOR" --det-threshold "$DET_THRESHOLD" --device cuda "${BIAS_ARGS[@]}"
+        --detector "$DETECTOR" --det-threshold "$DET_THRESHOLD" --device cuda ${BIAS_ARGS[@]+"${BIAS_ARGS[@]}"}
 fi
 BOXES="$OUT_BC/all_records.jsonl"     # every other classifier reuses these boxes
 BC_ARM="$OUT_BC"
@@ -97,7 +120,7 @@ if [[ "$PROMPT_BIAS" == "self" ]]; then
 fi
 
 echo "===== SpeciesNet + roll-up + geofence ====="
-OUT_SN="$OUT_ROOT/speciesnet-ens-$VTAG-$DTAG"
+OUT_SN="$OUT_ROOT/speciesnet-ens-$VTAG-$DTAG-$GEO_TAG"
 wytrap classify --records "$BOXES" --output "$OUT_SN" --classifier speciesnet-ensemble \
     --vocab "$VOCAB" --admin1 "$ADMIN1"
 
