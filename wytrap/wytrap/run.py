@@ -257,12 +257,30 @@ def _write_manifest(output_dir: Path, classifier: BoxClassifier | None, extra: d
     m = {"wytrap_version": _version(), "classifier": classifier.describe() if classifier else None}
     m.update(extra)
     (output_dir / "manifest.json").write_text(json.dumps(m, indent=2, default=str))
+    lins = classifier.output_lineages() if classifier else {}
+    if lins:
+        # what this run could say, for `wytrap eval` to score it at that resolution
+        (output_dir / "classes.json").write_text(json.dumps(lins, indent=0))
     prompts = getattr(classifier, "prompts", None)
     if prompts:
         # `wytrap calibrate` needs the prompt order and the bias in force
         (output_dir / "prompts.json").write_text(json.dumps(
             {"prompts": prompts, "common": classifier.common_names(),
              "prompt_bias": getattr(classifier, "prompt_bias_path", None)}, indent=1))
+
+
+def _log_resolution(classifier: BoxClassifier, plog) -> None:
+    """The model's resolution against the vocabulary: its coarse-only groups,
+    and the vocabulary nodes it has no class for (it can never name those;
+    often a spelling or synonym mismatch between the two taxonomies)."""
+    if classifier.vocab is None or not classifier.class_lineages():
+        return
+    res = classifier.resolution()
+    for (rank, name), labs in res["groups"].items():
+        plog(f"  resolution group: {rank} {name} = {' + '.join(labs)}")
+    if res["unnamed"]:
+        plog(f"  WARNING: {len(res['unnamed'])} vocabulary node(s) this model has no class for "
+             f"(check the binomials if it should know them): {', '.join(res['unnamed'])}")
 
 
 def _version() -> str:
@@ -373,6 +391,7 @@ def process_folder(input_dir: str | Path,
         for k, v in classifier.describe().items():
             if k != "classifier" and v is not None and not isinstance(v, (dict, list)):
                 plog(f"  {k:<16}: {v}")
+        _log_resolution(classifier, plog)
     plog(f"det threshold     : {det_threshold}")
     plog(f"box quality       : min_pixel_side={min_pixel_side}px, "
          f"border_overlap>={border_overlap_truncated:.0%}, ar>{max_aspect_ratio}")
@@ -432,6 +451,7 @@ def reclassify(records_path: str | Path,
     for k, v in classifier.describe().items():
         if k != "classifier" and v is not None and not isinstance(v, (dict, list)):
             plog(f"  {k:<16}: {v}")
+    _log_resolution(classifier, plog)
 
     records = [json.loads(l) for l in open(records_path) if l.strip()]
     root = common_root([r["image_path"] for r in records])

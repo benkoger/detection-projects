@@ -85,15 +85,32 @@ class BoxClassifier(ABC):
         """Settings worth recording in the run's manifest."""
         d = {"classifier": self.name, "vocab": self.vocab_path, "topk": self.topk,
              "device": self.device}
-        # Coarse classes that are the model's finest name for several vocabulary
-        # nodes (an Odocoileus class over mule + white-tailed deer): `wytrap eval`
-        # scores predictions of them at the model's resolution.
-        lins = self.class_lineages() if self.vocab is not None else {}
-        if lins:
-            d["resolution_groups"] = [
-                {"taxon": f"{rank}:{name}", "labels": labels}
-                for (rank, name), labels in self.vocab.resolution_groups(lins).items()]
+        if self.vocab is not None and self.class_lineages():
+            res = self.resolution()
+            # coarse classes that are the model's finest name for several nodes
+            # (an Odocoileus class over mule + white-tailed deer)
+            d["resolution_groups"] = [{"taxon": f"{r}:{n}", "labels": labs}
+                                      for (r, n), labs in res["groups"].items()]
+            # nodes the model has no class for at all: it can never name them
+            d["unnamed_nodes"] = res["unnamed"]
         return d
+
+    def output_lineages(self) -> dict[str, dict]:
+        """The classes this run can output (the candidate set when restricted
+        to a vocabulary), code -> lineage. Written to the run's classes.json so
+        `wytrap eval` judges the model at the resolution it actually had."""
+        lins = self.class_lineages()
+        cand = self.candidate_classes()
+        return {c: l for c, l in lins.items() if cand is None or c in cand}
+
+    def resolution(self) -> dict:
+        """Against the vocabulary: the model's groups, and the nodes it cannot name."""
+        lins = self.output_lineages()
+        groups = self.vocab.resolution_groups(lins)
+        named = {lab for lin in lins.values()
+                 for lab, rel in [self.vocab.resolve_lineage(lin)] if lab and rel in ("exact", "finer")}
+        named |= {lab for labs in groups.values() for lab in labs}
+        return {"groups": groups, "unnamed": [l for l in self.vocab.labels if l not in named]}
 
     # ---- shared helpers ----------------------------------------------------
     def candidate_classes(self) -> set[str] | None:

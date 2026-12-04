@@ -57,9 +57,9 @@ Usage:
   node. `top1` stays strict (the node itself) so models remain comparable.
   A coarse prediction from a model that also has the finer classes
   (SpeciesNet's "odocoileus species" beside "mule deer") is a hedge and stays
-  a roll-up. The groups come from the run's manifest.json, or for older runs
-  are inferred from the records: a coarse taxon the model predicts and never
-  names a node under, at top-1 or anywhere in its top-k.
+  a roll-up. The model's classes come from the run's classes.json, or for
+  older runs are rebuilt from the model its manifest.json names; only when
+  neither is possible are they guessed from the records, with a warning.
 
 Writes <out>/metrics.json, per_image.csv, confusion_matrix.csv/.png (rows:
 ground-truth classes; columns: the same classes, then
@@ -114,6 +114,7 @@ DEFAULT_GT_ALIASES: dict[str, list[str]] = {
     "magpie": ["corvid"], "crow": ["corvid"], "raven": ["corvid"],
     "porcupine": ["north american porcupine"],
     "badger": ["american badger"],
+    "grizzly": ["brown bear"], "grizzly bear": ["brown bear"],
     "bird": ["class:aves"],
 }
 DEFAULT_DET_SWEEP = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95]
@@ -215,6 +216,7 @@ RELATION_COUNTS: Counter = Counter()
 # nodes, (rank, taxon) -> display label, and display label -> nodes spanned.
 MODEL_GROUPS: dict[tuple[str, str], str] = {}
 GROUP_MEMBERS: dict[str, list[str]] = {}
+UNNAMEABLE: list[str] = []      # vocabulary nodes the scored model has no class for
 
 
 def group_display(rank: str, taxon: str, common: str = "") -> str:
@@ -224,22 +226,56 @@ def group_display(rank: str, taxon: str, common: str = "") -> str:
     return f"{common} ({sci})" if common and common.lower() != taxon.lower() else sci
 
 
-def _manifest_groups(dirs: list[Path]) -> dict[tuple[str, str], list[str]] | None:
-    """Groups recorded by the classifier at run time; None if no manifest has them."""
-    found = None
+def _model_classes(dirs: list[Path]) -> tuple[dict[str, dict] | None, str]:
+    """The classes the scored model could output, code -> lineage, and where
+    they came from: the run's classes.json, else rebuilt from the model named
+    in its manifest.json (AddaxAI taxonomy.csv restricted to the recorded
+    candidate set; SpeciesNet's label file, restricted to the vocabulary when
+    the run was). None when neither works."""
+    for d in dirs:
+        f = d / "classes.json"
+        if f.is_file():
+            try:
+                return json.loads(f.read_text()), "classes.json"
+            except ValueError:
+                pass
+    man = None
     for d in dirs:
         try:
-            m = json.loads((d / "manifest.json").read_text())
+            man = json.loads((d / "manifest.json").read_text()).get("classifier")
         except (OSError, ValueError):
             continue
-        rg = (m.get("classifier") or {}).get("resolution_groups")
-        if rg is None:
-            continue
-        found = found or {}
-        for g in rg:
-            rank, _, name = g["taxon"].partition(":")
-            found[(rank, name)] = list(g["labels"])
-    return found
+        if man:
+            break
+    if not man:
+        return None, ""
+    kind, model = man.get("classifier", ""), man.get("model")
+    try:
+        if kind == "bioclip":
+            return {}, "BioCLIP (species prompts only)"
+        if kind == "addax" and model:
+            from wytrap.classifiers.addax import load_label_map, load_model_dir
+            _, lins = load_label_map(load_model_dir(model))
+            cand = man.get("candidate_set")
+            if isinstance(cand, list):
+                lins = {c: l for c, l in lins.items() if c in set(cand)}
+            return lins, f"rebuilt from {model}"
+        if kind.startswith("speciesnet") and model:
+            from speciesnet.utils import ModelInfo
+            from wytrap.taxonomy import speciesnet_lineage
+            with open(ModelInfo(model).classifier_labels, encoding="utf-8") as f:
+                lins = {l.strip(): speciesnet_lineage(l.strip()) for l in f if l.strip()}
+            how = f"rebuilt from {model}"
+            if man.get("vocab"):
+                # the run was restricted; today's vocabulary stands in for the one it used
+                cand = VOCAB.candidate_classes(lins)
+                lins = {c: l for c, l in lins.items() if c in cand}
+                how += ", restricted to --vocab"
+            return lins, how
+    except Exception as e:  # noqa: BLE001 - model files unreachable: fall back
+        log.warning("could not rebuild the %s classes of %s (%s: %s)", kind, model,
+                    type(e).__name__, e)
+    return None, ""
 
 
 def _inferred_groups(preds: dict[str, dict]) -> dict[tuple[str, str], list[str]]:
@@ -264,12 +300,7 @@ def _inferred_groups(preds: dict[str, dict]) -> dict[tuple[str, str], list[str]]
             see(d.get("lineage"), d.get("scientific_label"), d.get("fine_label"))
             for e in d.get("topk") or []:
                 see(e.get("lineage"), e.get("scientific"), e.get("common"))
-    out = {}
-    for rn in sorted(coarse):
-        under = VOCAB.labels_under(*rn)
-        if under and not set(under) & named:
-            out[rn] = under
-    return out
+    return VOCAB.groups_for(named, coarse)
 
 
 def set_model_groups(dirs: list[Path], preds: dict[str, dict]) -> dict[str, list[str]]:
@@ -277,12 +308,24 @@ def set_model_groups(dirs: list[Path], preds: dict[str, dict]) -> dict[str, list
     label for the class (its records' fine_label, e.g. 'deer')."""
     MODEL_GROUPS.clear()
     GROUP_MEMBERS.clear()
+    UNNAMEABLE.clear()
     if VOCAB is None:
         return {}
-    groups = _manifest_groups(dirs)
-    source = "manifest"
-    if groups is None:
-        groups, source = _inferred_groups(preds), "inferred from the records"
+    lins, source = _model_classes(dirs)
+    if lins is not None:
+        groups = VOCAB.resolution_groups(lins)
+        if lins:
+            named = {lab for lin in lins.values()
+                     for lab, rel in [VOCAB.resolve_lineage(lin)] if lab and rel in ("exact", "finer")}
+            named |= {lab for labs in groups.values() for lab in labs}
+            UNNAMEABLE[:] = [l for l in VOCAB.labels if l not in named]
+    else:
+        groups = _inferred_groups(preds)
+        source = "GUESSED from the records (no classes.json, model files unreachable)"
+        if groups:
+            log.warning("model resolution groups guessed from the records: a coarse taxon "
+                        "the model never named anything under here, which can also be a "
+                        "class it simply never needed on this data")
     common: dict[tuple[str, str], Counter] = defaultdict(Counter)
     for rec in preds.values():
         for d in rec.get("detections") or []:
@@ -926,12 +969,18 @@ def evaluate_model(name: str, dirs: list[Path], labels: list[dict], args, merges
         log.info("%d labelled images, %d without predictions, %d unlabelled (skipped), "
                  "%d %s evaluated", len(labels), missing, n_unl, len(items), unit)
         log.info("gt distribution: %s", dict(Counter(it["gt"] for it in items).most_common()))
+        blind = sorted({it["gt"] for it in items if it["is_animal"]} & set(UNNAMEABLE))
+        if blind:
+            log.warning("this model has no class for ground-truth node(s) %s: every one of "
+                        "those images is scored wrong (a binomial mismatch with the "
+                        "vocabulary, or the model really lacks them)", blind)
         if UNRESOLVED_GT:
             log.warning("ground-truth labels not in the vocabulary (kept as written, every "
                         "prediction for them counts as wrong): %s", dict(UNRESOLVED_GT))
         metrics, cls_items, conf, classes = evaluate(items, args, merges)
         metrics["config"] = {k: v for k, v in vars(args).items() if not callable(v)}
         metrics["model"] = name
+        metrics["model_resolution"] = {"groups": groups, "ground_truth_without_a_class": blind}
         metrics["run_folders"] = [str(d) for d in dirs]
         if VOCAB is not None:
             metrics["vocab_resolution"] = dict(RELATION_COUNTS)
