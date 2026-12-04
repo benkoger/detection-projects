@@ -83,8 +83,17 @@ class BoxClassifier(ABC):
 
     def describe(self) -> dict:
         """Settings worth recording in the run's manifest."""
-        return {"classifier": self.name, "vocab": self.vocab_path, "topk": self.topk,
-                "device": self.device}
+        d = {"classifier": self.name, "vocab": self.vocab_path, "topk": self.topk,
+             "device": self.device}
+        # Coarse classes that are the model's finest name for several vocabulary
+        # nodes (an Odocoileus class over mule + white-tailed deer): `wytrap eval`
+        # scores predictions of them at the model's resolution.
+        lins = self.class_lineages() if self.vocab is not None else {}
+        if lins:
+            d["resolution_groups"] = [
+                {"taxon": f"{rank}:{name}", "labels": labels}
+                for (rank, name), labels in self.vocab.resolution_groups(lins).items()]
+        return d
 
     # ---- shared helpers ----------------------------------------------------
     def candidate_classes(self) -> set[str] | None:

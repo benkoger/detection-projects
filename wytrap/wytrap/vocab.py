@@ -206,25 +206,13 @@ class Vocab:
                 continue
             info[code] = (n, lab, rel)
         has_listed = {lab for n, lab, _ in info.values() if n["species"] in self.binomial_index}
-        keep = set()
         # A class coarser than the nodes it spans ("Odocoileus spp." against
         # mule deer + white-tailed deer nodes) is the model's only way to name
         # them when it has no finer class for any of them: keep it, or every
-        # deer is forced onto elk or coyote. Its predictions resolve as roll-ups.
-        covered = {lab for _, lab, _ in info.values()}
-        for code, lin in lineages.items():
-            if code in info:
-                continue
-            n = {k: (lin.get(k) or "").strip().lower() for k in RANKS}
-            if n["species"] and n["genus"] and " " not in n["species"]:
-                n["species"] = f"{n['genus']} {n['species']}"
-            lab, rel = self.resolve_lineage(n)
-            rn = self.pred_rank_name(n)
-            if rel != "coarser" or rn is None:
-                continue
-            under = self.labels_under(*rn)
-            if under and not set(under) & covered:
-                keep.add(code)
+        # deer is forced onto elk or coyote. See resolution_groups().
+        groups = self.resolution_groups(lineages)
+        keep = {code for code, lin in lineages.items()
+                if code not in info and self.pred_rank_name(lin) in groups}
         for code, (n, lab, rel) in info.items():
             if n["species"]:
                 if n["species"] in self.binomial_index or lab not in has_listed:
@@ -234,6 +222,35 @@ class Vocab:
             elif n["genus"] and n["genus"] in listed_genera:
                 keep.add(code)
         return keep
+
+    def resolution_groups(self, lineages: dict[str, dict]) -> dict[tuple[str, str], list[str]]:
+        """The model's coarse classes that are its only name for the nodes under them.
+
+        `lineages` is the model's class code -> lineage. A class above the
+        nodes' rank (genus Odocoileus over the mule deer and white-tailed deer
+        nodes) whose nodes the model has no finer class for is the finest the
+        model can say there: a group at the model's resolution, not a hedge.
+        Returns (rank, taxon) -> the vocabulary labels it spans, e.g.
+        {("genus", "odocoileus"): ["mule deer", "white-tailed deer"]}.
+        A coarse class beside finer ones (SpeciesNet's "odocoileus species"
+        next to "mule deer") is a roll-up and is not returned.
+        """
+        covered: set[str] = set()
+        coarse: set[tuple[str, str]] = set()
+        for lin in lineages.values():
+            lab, rel = self.resolve_lineage(lin)
+            if lab is not None and rel in ("exact", "finer"):
+                covered.add(lab)
+            elif rel == "coarser":
+                rn = self.pred_rank_name(lin)
+                if rn:
+                    coarse.add(rn)
+        out = {}
+        for rn in sorted(coarse):
+            under = self.labels_under(*rn)
+            if under and not set(under) & covered:
+                out[rn] = under
+        return out
 
     def species(self) -> list[dict]:
         """The prompts as wytrap Species dicts (the BioCLIP candidate set)."""

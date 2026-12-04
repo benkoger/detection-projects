@@ -36,7 +36,7 @@ questions are answered:
   are one model: their records are pooled across cameras and each model
   is scored on its own, into <out>/<model>/, followed by comparison.csv,
   per_image_by_model.csv and confusion_matrices.png (one panel per model,
-  same rows and columns) in <out>.
+  each in the model's own vocabulary, rows in one order) in <out>.
 
 Usage:
     wytrap eval \\
@@ -48,9 +48,24 @@ Usage:
 
     wytrap eval --labels DATA/labels.json --pred DATA/output --vocab taxonomy/wyoming_vocab.csv
 
+  Models name taxa at different resolutions. When a model's only class for
+  several vocabulary nodes is a coarser one (an AddaxAI "deer" class, genus
+  Odocoileus, over the mule deer and white-tailed deer nodes), that class is
+  the finest it can say there: its predictions are reported as a named
+  group, "deer (genus Odocoileus)", not as a roll-up, and scored by
+  `top1_at_model_resolution` as correct when the group contains the true
+  node. `top1` stays strict (the node itself) so models remain comparable.
+  A coarse prediction from a model that also has the finer classes
+  (SpeciesNet's "odocoileus species" beside "mule deer") is a hedge and stays
+  a roll-up. The groups come from the run's manifest.json, or for older runs
+  are inferred from the records: a coarse taxon the model predicts and never
+  names a node under, at top-1 or anywhere in its top-k.
+
 Writes <out>/metrics.json, per_image.csv, confusion_matrix.csv/.png (rows:
-ground-truth classes; columns: the same classes, then the most frequent
-other predictions, roll-ups pooled as "rolled up", the rest as "other"),
+ground-truth classes; columns: the same classes, then
+the most frequent other predictions, roll-ups pooled as "rolled up", the
+rest as "other"; both sides in the model's vocabulary, so a group is a row
+and its hits sit on the diagonal),
 confusion_matrix_full.csv (every predicted label), eval.log.
 """
 
@@ -196,6 +211,112 @@ def merged(name: str, merges: dict[str, str]) -> str:
 
 VOCAB: Vocab | None = None   # set from --vocab; replaces string merges
 RELATION_COUNTS: Counter = Counter()
+# The model being scored: coarse taxa that are its finest name for several
+# nodes, (rank, taxon) -> display label, and display label -> nodes spanned.
+MODEL_GROUPS: dict[tuple[str, str], str] = {}
+GROUP_MEMBERS: dict[str, list[str]] = {}
+
+
+def group_display(rank: str, taxon: str, common: str = "") -> str:
+    """'deer (genus Odocoileus)'; just 'genus Odocoileus' without a common name."""
+    sci = f"{rank} {taxon.capitalize()}"
+    common = (common or "").strip()
+    return f"{common} ({sci})" if common and common.lower() != taxon.lower() else sci
+
+
+def _manifest_groups(dirs: list[Path]) -> dict[tuple[str, str], list[str]] | None:
+    """Groups recorded by the classifier at run time; None if no manifest has them."""
+    found = None
+    for d in dirs:
+        try:
+            m = json.loads((d / "manifest.json").read_text())
+        except (OSError, ValueError):
+            continue
+        rg = (m.get("classifier") or {}).get("resolution_groups")
+        if rg is None:
+            continue
+        found = found or {}
+        for g in rg:
+            rank, _, name = g["taxon"].partition(":")
+            found[(rank, name)] = list(g["labels"])
+    return found
+
+
+def _inferred_groups(preds: dict[str, dict]) -> dict[tuple[str, str], list[str]]:
+    """For runs without them in the manifest: coarse taxa the model predicts
+    whose nodes it never names, at top-1 or anywhere in any top-k."""
+    coarse: set[tuple[str, str]] = set()
+    named: set[str] = set()
+
+    def see(lineage, scientific, common):
+        lab, rel = VOCAB.resolve(lineage=lineage, scientific=scientific, common=common)
+        if lab is not None and rel in ("exact", "finer"):
+            named.add(lab)
+        elif rel == "coarser":
+            rn = VOCAB.pred_rank_name(lineage, scientific)
+            if rn:
+                coarse.add(rn)
+
+    for rec in preds.values():
+        for d in rec.get("detections") or []:
+            if d.get("det_label", "animal") != "animal":
+                continue
+            see(d.get("lineage"), d.get("scientific_label"), d.get("fine_label"))
+            for e in d.get("topk") or []:
+                see(e.get("lineage"), e.get("scientific"), e.get("common"))
+    out = {}
+    for rn in sorted(coarse):
+        under = VOCAB.labels_under(*rn)
+        if under and not set(under) & named:
+            out[rn] = under
+    return out
+
+
+def set_model_groups(dirs: list[Path], preds: dict[str, dict]) -> dict[str, list[str]]:
+    """Find the scored model's groups and name them after the model's own
+    label for the class (its records' fine_label, e.g. 'deer')."""
+    MODEL_GROUPS.clear()
+    GROUP_MEMBERS.clear()
+    if VOCAB is None:
+        return {}
+    groups = _manifest_groups(dirs)
+    source = "manifest"
+    if groups is None:
+        groups, source = _inferred_groups(preds), "inferred from the records"
+    common: dict[tuple[str, str], Counter] = defaultdict(Counter)
+    for rec in preds.values():
+        for d in rec.get("detections") or []:
+            rn = VOCAB.pred_rank_name(d.get("lineage"), d.get("scientific_label"))
+            if rn in groups:
+                common[rn][d.get("fine_label") or d.get("label") or ""] += 1
+    for rn, labels in groups.items():
+        name = common[rn].most_common(1)[0][0] if common[rn] else ""
+        disp = group_display(*rn, name)
+        MODEL_GROUPS[rn] = disp
+        GROUP_MEMBERS[disp] = labels
+    if GROUP_MEMBERS:
+        log.info("model resolution groups (%s): %s", source, "; ".join(
+            f"{g} = {' + '.join(m)}" for g, m in GROUP_MEMBERS.items()))
+    return dict(GROUP_MEMBERS)
+
+
+def in_group(pred: str | None, gt: str) -> bool:
+    """`pred` is one of the model's groups and contains the true node(s)."""
+    members = GROUP_MEMBERS.get(pred or "")
+    return bool(members) and all(g in members for g in GT_GROUPS.get(gt, [gt]))
+
+
+def model_label(gt: str) -> str:
+    """The ground truth in the scored model's vocabulary: the model's group
+    containing it ('deer (genus Odocoileus)' for a mule deer), else itself."""
+    for disp, members in GROUP_MEMBERS.items():
+        if all(g in members for g in GT_GROUPS.get(gt, [gt])):
+            return disp
+    return gt
+
+
+def correct_at_resolution(pred: str | None, gt: str) -> bool:
+    return pred == gt or in_group(pred, gt)
 
 
 def resolve_box_label(b: dict, merges: dict[str, str]) -> str:
@@ -209,9 +330,13 @@ def resolve_box_label(b: dict, merges: dict[str, str]) -> str:
     if lab is None:
         return "outside vocabulary"
     if rel == "coarser":
-        # Ancestor of one or more nodes: not credited at top-1, but scored
-        # by the hierarchical metric if it contains the ground-truth node.
+        # Ancestor of one or more nodes. The model's finest name there (one
+        # of its groups) is reported as that group; otherwise a roll-up: not
+        # credited at top-1, scored by the hierarchical metric if it contains
+        # the ground-truth node.
         rn = VOCAB.pred_rank_name(b.get("lineage"), b.get("scientific_label"))
+        if rn in MODEL_GROUPS:
+            return MODEL_GROUPS[rn]
         return f"{rn[0]}:{rn[1]} (coarser)" if rn else "outside vocabulary"
     return lab
 
@@ -221,11 +346,16 @@ def resolve_topk_entry(e: dict, merges: dict[str, str]) -> str:
         return merged(e["common"], merges)
     lab, rel = VOCAB.resolve(lineage=e.get("lineage"), scientific=e.get("scientific"),
                              common=e.get("common"))
-    return lab if lab and rel != "coarser" else "outside vocabulary"
+    if lab and rel == "coarser":
+        rn = VOCAB.pred_rank_name(e.get("lineage"), e.get("scientific"))
+        return MODEL_GROUPS.get(rn, "outside vocabulary")
+    return lab if lab else "outside vocabulary"
 
 
 def rollup_consistent(pred: str | None, gt: str) -> bool:
     """A coarser prediction whose taxon contains the ground-truth node."""
+    if in_group(pred, gt):
+        return True
     if VOCAB is None or not pred or not pred.endswith(" (coarser)"):
         return False
     rank, _, name = pred[:-len(" (coarser)")].partition(":")
@@ -281,6 +411,8 @@ def credit_group(gt: str, label: str | None) -> str | None:
         return label
     if label in group:
         return gt
+    if label in GROUP_MEMBERS and set(GROUP_MEMBERS[label]) <= set(group):
+        return gt         # the model's 'fox' group for a reviewer's 'fox'
     if label.endswith(" (coarser)"):
         rank, _, name = label[:-len(" (coarser)")].partition(":")
         under = VOCAB.labels_under(rank, name)
@@ -403,6 +535,8 @@ def evaluate(items: list[dict], args, merges: dict[str, str]) -> dict:
         top1 = credit_group(it["gt"], top1)
         topk = list(dict.fromkeys(credit_group(it["gt"], k) for k in topk))
         cls_items.append({**it, "pred": top1, "raw_pred": raw_pred, "cls_score": score, "topk": topk,
+                          "gt_res": model_label(it["gt"]),
+                          "correct_res": correct_at_resolution(top1, it["gt"]),
                           "n_boxes": len(boxes),
                           "worst_quality": _worst_quality(it["all_boxes"], t)})
     n_animal = sum(it["is_animal"] for it in items)
@@ -420,13 +554,19 @@ def evaluate(items: list[dict], args, merges: dict[str, str]) -> dict:
         topk_acc[f"top{k}"] = round(hits / len(cls_items), 4)
     out["classification"]["accuracy"] = topk_acc
     n = len(cls_items)
-    rolled = [it for it in cls_items if it["pred"] and it["pred"].endswith(" (coarser)")]
+    grouped = [it for it in cls_items if it["pred"] in GROUP_MEMBERS]
+    rolled = [it for it in cls_items if it["pred"] and it["pred"].endswith(" (coarser)")] + grouped
     consistent = sum(rollup_consistent(it["pred"], it["gt"]) for it in rolled)
+    res_hits = sum(it["correct_res"] for it in cls_items)
+    topk_acc["top1_at_model_resolution"] = round(res_hits / n, 4)
+    out["classification"]["model_groups"] = dict(GROUP_MEMBERS)
     out["classification"]["hierarchical"] = {
         # correct at the node's rank, or a roll-up to an ancestor of the true node
         "top1_or_consistent_rollup": round((sum(it["gt"] == it["pred"] for it in cls_items)
                                             + consistent) / n, 4),
+        # roll-ups include predictions of the model's groups; hedges are the rest
         "rollup_rate": round(len(rolled) / n, 4),
+        "model_group_rate": round(len(grouped) / n, 4),
         "rollup_consistent_rate": round(consistent / len(rolled), 4) if rolled else None,
         "outside_vocabulary_rate": round(sum(it["pred"] == "outside vocabulary"
                                              for it in cls_items) / n, 4),
@@ -443,11 +583,13 @@ def evaluate(items: list[dict], args, merges: dict[str, str]) -> dict:
                          "top1_accuracy": round(acc, 4), "n": len(kept)})
     out["classification"]["accuracy_vs_coverage"] = cov_rows
 
-    # per-class P/R and confusion
-    classes = sorted({it["gt"] for it in cls_items} | {it["pred"] for it in cls_items})
+    # per-class P/R and confusion, in the model's vocabulary: ground truth
+    # its groups contain is a group row ('deer (genus Odocoileus)'), so a
+    # model that can only say "deer" is scored on its diagonal
+    classes = sorted({it["gt_res"] for it in cls_items} | {it["pred"] for it in cls_items})
     conf: dict[str, Counter] = {c: Counter() for c in classes}
     for it in cls_items:
-        conf[it["gt"]][it["pred"]] += 1
+        conf[it["gt_res"]][it["pred"]] += 1
     per_class = {}
     for c in classes:
         tp = conf[c][c]
@@ -496,8 +638,8 @@ def _column(pred: str) -> str:
 
 
 def gt_order(conf: dict[str, Counter], cls_items: list[dict]) -> list[str]:
-    """Ground-truth classes, most frequent first."""
-    support = Counter(it["gt"] for it in cls_items)
+    """Ground-truth classes in the model's vocabulary, most frequent first."""
+    support = Counter(it["gt_res"] for it in cls_items)
     return [c for c, _ in support.most_common()]
 
 
@@ -575,13 +717,14 @@ def write_confusion(conf, classes, cls_items, out_dir: Path, max_extra: int) -> 
 
 def write_comparison(results: dict[str, dict], out_dir: Path, max_extra: int = 8) -> None:
     """One row per model, one wide per-image table, and every model's
-    confusion matrix on the same rows and columns side by side."""
+    confusion matrix (in its own vocabulary) in one figure."""
     with open(out_dir / "comparison.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["model", "n", "top1", "hier", "rollup", "outside", "top3",
-                    "det_best_f1", "det_best_threshold"])
-        log.info("\n%-48s %5s %6s %6s %7s %8s %6s", "model", "n", "top1", "hier",
-                 "rollup", "outside", "top3")
+                    "det_best_f1", "det_best_threshold", "top1_at_model_resolution",
+                    "model_groups"])
+        log.info("\n%-48s %5s %6s %6s %7s %8s %6s %7s", "model", "n", "top1", "hier",
+                 "rollup", "outside", "top3", "top1@res")
         for name, r in results.items():
             c = r["metrics"].get("classification", {})
             acc, h = c.get("accuracy", {}), c.get("hierarchical", {})
@@ -589,53 +732,60 @@ def write_comparison(results: dict[str, dict], out_dir: Path, max_extra: int = 8
             row = [name, c.get("animal_images_with_detection", 0), acc.get("top1"),
                    h.get("top1_or_consistent_rollup"), h.get("rollup_rate"),
                    h.get("outside_vocabulary_rate"), acc.get("top3"),
-                   best["f1"], best["det_threshold"]]
+                   best["f1"], best["det_threshold"], acc.get("top1_at_model_resolution"),
+                   "; ".join(f"{g} = {' + '.join(m)}" for g, m in r.get("groups", {}).items())]
             w.writerow(row)
-            log.info("%-48s %5d %6.3f %6.3f %7.3f %8.3f %6.3f", name, row[1],
-                     *[x or 0.0 for x in row[2:7]])
+            log.info("%-48s %5d %6.3f %6.3f %7.3f %8.3f %6.3f %7.3f", name, row[1],
+                     *[x or 0.0 for x in row[2:7]], row[9] or 0.0)
 
     keys = list(dict.fromkeys(k for r in results.values() for k in r["by_key"]))
     with open(out_dir / "per_image_by_model.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["key", "gt"] + [f"{n}:{x}" for n in results for x in ("pred", "cls_score")]
-                   + ["n_models_correct"])
+                   + ["n_models_correct", "n_models_correct_at_resolution"])
         for k in keys:
             its = [r["by_key"].get(k) for r in results.values()]
             gt = next(it["gt"] for it in its if it)
             w.writerow([k, gt] + [v for it in its for v in
                                   ((it["pred"], round(it["cls_score"], 4)) if it else ("", ""))]
-                       + [sum(1 for it in its if it and it["pred"] == it["gt"])])
+                       + [sum(1 for it in its if it and it["pred"] == it["gt"]),
+                          sum(1 for it in its if it and it["correct_res"])])
 
     scored = {n: r for n, r in results.items() if r["conf"]}
     if not scored:
         return
+    # Each panel is in its model's own vocabulary (a model that can only say
+    # "deer" gets one 'deer (genus Odocoileus)' row for mule + white-tailed
+    # deer). Rows keep one order across panels: overall ground-truth support,
+    # a group row taking the place of its most frequent member.
     support: Counter = Counter()
     for r in scored.values():
         for it in r["cls_items"]:
             support[it["gt"]] += 1
-    rows = [c for c, _ in support.most_common()]
-    # the most frequent wrong labels over all models get their own column
-    # (dog -> gray wolf must show), the rest are pooled as "other"
-    extra: Counter = Counter()
-    for r in scored.values():
-        for g in rows:
-            for p, n in r["conf"].get(g, {}).items():
-                if p not in set(rows):
-                    extra[_column(p)] += n
-    named = [c for c, _ in extra.most_common() if c not in (ROLLED_UP, OUTSIDE, OTHER)][:max_extra]
-    cols = rows + named + [c for c in (ROLLED_UP, OUTSIDE) if c in extra] + \
-        ([OTHER] if set(extra) - set(named) - {ROLLED_UP, OUTSIDE} else [])
+    order = [c for c, _ in support.most_common()]
+    panels = []
+    for name, r in scored.items():
+        to_res = {it["gt"]: it["gt_res"] for it in r["cls_items"]}
+        rows = list(dict.fromkeys(to_res[g] for g in order if g in to_res))
+        cols, m = display_matrix(r["conf"], rows, max_extra)
+        acc = r["metrics"]["classification"]["accuracy"]
+        title = f"{name}\ntop-1 {acc.get('top1', 0):.3f}"
+        if r.get("groups"):
+            title += f" · at model resolution {acc.get('top1_at_model_resolution', 0):.3f}"
+        panels.append((rows, cols, m, title))
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        k = len(scored)
-        side = max(5, 0.4 * len(cols))
-        fig, axes = plt.subplots(1, k, figsize=(side * k, side), squeeze=False)
-        for ax, (name, r) in zip(axes[0], scored.items()):
-            _, m = display_matrix(r["conf"], rows, 0, cols=cols)
-            top1 = r["metrics"]["classification"]["accuracy"].get("top1", 0)
-            _plot_matrix(ax, rows, cols, m, f"{name}\ntop-1 {top1:.3f}")
+        k = len(panels)
+        ncol = min(3, k)
+        nrow = -(-k // ncol)
+        side = max(5, 0.4 * max(len(c) for _, c, _, _ in panels))
+        fig, axes = plt.subplots(nrow, ncol, figsize=(side * ncol, side * nrow), squeeze=False)
+        for ax, (rows, cols, m, title) in zip(axes.flat, panels):
+            _plot_matrix(ax, rows, cols, m, title)
+        for ax in list(axes.flat)[k:]:
+            ax.axis("off")
         fig.tight_layout()
         fig.savefig(out_dir / "confusion_matrices.png", dpi=130)
         plt.close(fig)
@@ -649,7 +799,7 @@ def write_per_image(items: list[dict], cls_by_key: dict[str, dict], t: float,
         w = csv.writer(f)
         w.writerow(["key", "seq_id", "location", "hour", "gt", "is_animal",
                     "n_boxes_at_t", "max_det_score", "n_boxes_any_quality", "pred", "cls_score",
-                    "topk", "correct", "pred_label"])
+                    "topk", "correct", "pred_label", "correct_at_resolution"])
         for it in items:
             boxes = [b for b in it["boxes"] if b["det_score"] >= t]
             c = cls_by_key.get(it["key"])
@@ -662,6 +812,7 @@ def write_per_image(items: list[dict], cls_by_key: dict[str, dict], t: float,
                 "|".join(c["topk"]) if c else "",
                 int(c["gt"] == c["pred"]) if c else "",
                 c["raw_pred"] if c else "",
+                int(c["correct_res"]) if c else "",
             ])
 
 
@@ -768,6 +919,7 @@ def evaluate_model(name: str, dirs: list[Path], labels: list[dict], args, merges
         for d in dirs:
             log.info("run folder: %s", d)
         preds = load_predictions(dirs)
+        groups = set_model_groups(dirs, preds)
         items, missing, n_unl = build_items(labels, preds, merges, args.quality,
                                             args.sequence_level, args.unlabelled)
         unit = "sequences" if args.sequence_level else "images"
@@ -794,7 +946,7 @@ def evaluate_model(name: str, dirs: list[Path], labels: list[dict], args, merges
         if conf:
             write_confusion(conf, classes, cls_items, out_dir, args.cm_extra)
         log.info("wrote %s", out_dir)
-        return {"metrics": metrics, "cls_items": cls_items, "conf": conf,
+        return {"metrics": metrics, "cls_items": cls_items, "conf": conf, "groups": groups,
                 "by_key": {c["key"]: c for c in cls_items}}
     finally:
         logging.getLogger().removeHandler(fh)
