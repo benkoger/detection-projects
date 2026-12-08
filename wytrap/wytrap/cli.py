@@ -115,7 +115,7 @@ def _add_detector_args(p: argparse.ArgumentParser) -> None:
 
 
 def _add_common_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
+    p.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
     p.add_argument("--log-file", default=None,
                    help="persistent log (default <output>/wytrap.log); appended to")
 
