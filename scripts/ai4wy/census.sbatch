@@ -45,7 +45,7 @@ DETECTOR="${DETECTOR:-MDV1000-redwood}"
 ADMIN1="${ADMIN1:-WY}"
 VTAG=$(basename "$VOCAB" .csv)
 DTAG=$(echo "$DETECTOR" | tr '[:upper:]' '[:lower:]')
-OUT="$DATA_DIR/output"
+OUT="${OUT_DIR:-$DATA_DIR/output}"
 
 source "$VENV/bin/activate"
 cd "$SLURM_SUBMIT_DIR"
@@ -57,8 +57,8 @@ RUNS=()
 for d in "$OUT"/*/; do
     CAM=$(basename "$d")
     [[ -n "$CAMERAS" && "${CAM,,}" != *"${CAMERAS,,}"* ]] && continue
-    BOXES="$d/bioclip-$VTAG-$DTAG/all_records.jsonl"
-    [[ -f "$BOXES" ]] || { echo "[census] $CAM: no deploy records yet, skipping"; continue; }
+    BOXES=$(ls "$d"bioclip-"$VTAG-$DTAG"*/all_records.jsonl 2>/dev/null | grep -v -- '-calib/' | head -1 || true)
+    [[ -n "$BOXES" && -f "$BOXES" ]] || { echo "[census] $CAM: no deploy records yet, skipping"; continue; }
 
     # ---- SpeciesNet on the deploy run's boxes, no vocabulary: whatever it
     # can name, it names. The geofence still drops species not known in WY.
@@ -78,4 +78,12 @@ wytrap census --out "$OUT/census${CAMERAS:+-$CAMERAS}" --vocab "$VOCAB" \
 # that has a merged/ folder (all of them, if deploy_cameras.sh ran this)
 echo "===== combined tables ====="
 wytrap merge --combine "$OUT"
+
+# ---- score every model against the review labels, when there are any
+if [[ -f "$DATA_DIR/labels.json" ]]; then
+    echo "===== eval ====="
+    wytrap eval --labels "$DATA_DIR/labels.json" --pred "$OUT" --vocab "$VOCAB" \
+        | { grep -v "^loaded \|^run folder: " || true; } \
+        || echo "[census] eval skipped (see above)"
+fi
 echo "[census] done"

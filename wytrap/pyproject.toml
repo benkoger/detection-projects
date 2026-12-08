@@ -29,3 +29,6 @@ wytrap = "wytrap.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["wytrap*"]
+
+[tool.setuptools.package-data]
+wytrap = ["view.html"]

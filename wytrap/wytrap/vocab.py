@@ -31,13 +31,15 @@ class Member:
     lineage: dict[str, str]           # rank -> canonical name (lower-cased)
     rank: str                         # deepest filled rank
     prompts: list[tuple[str, str]] = field(default_factory=list)  # (binomial, common)
+    synonyms: list[str] = field(default_factory=list)  # other names models use (lower-cased)
 
 
 @dataclass
 class Vocab:
     members: list[Member]
     labels: list[str]
-    binomial_index: dict[str, Member]  # lower-cased binomial -> member
+    binomial_index: dict[str, Member]  # lower-cased binomial (prompt or synonym) -> member
+    genus_alias: dict[str, str] = field(default_factory=dict)  # synonym genus -> vocab genus
 
     @classmethod
     def load(cls, path: str | Path) -> "Vocab":
@@ -56,17 +58,51 @@ class Vocab:
                     continue
                 sci, _, com = p.partition("|")
                 prompts.append((sci.strip(), (com or sci).strip()))
-            members.append(Member(r["label"].strip(), lin, rank, prompts))
+            # Names other taxonomies use for this taxon (a renamed genus, a
+            # different epithet spelling, a regional stand-in species). They
+            # only match model labels; unlike prompts, BioCLIP never sees them.
+            syn = [" ".join(x.lower().split()) for x in (r.get("synonyms") or "").split(";")
+                   if x.strip()]
+            members.append(Member(r["label"].strip(), lin, rank, prompts, syn))
         labels = list(dict.fromkeys(m.label for m in members))
         idx = {sci.lower(): m for m in members for sci, _ in m.prompts}
-        return cls(members, labels, idx)
+        idx.update({x: m for m in members for x in m.synonyms if " " in x})
+        # A synonym's genus stands for the member's genus wherever a model uses
+        # it without a species (AddaxAI's genus-only "chipmunk" = Neotamias),
+        # unless it is a genus of the vocabulary itself or names two genera.
+        genera = {m.lineage["genus"] for m in members if m.lineage["genus"]}
+        alias: dict[str, set[str]] = {}
+        for m in members:
+            for x in m.synonyms:
+                g = x.split()[0]
+                if m.lineage["genus"] and g != m.lineage["genus"] and g not in genera:
+                    alias.setdefault(g, set()).add(m.lineage["genus"])
+        genus_alias = {g: next(iter(t)) for g, t in alias.items() if len(t) == 1}
+        return cls(members, labels, idx, genus_alias)
+
+    def norm_lineage(self, lin: dict | None) -> dict[str, str]:
+        """Lower-cased ranks, species as a full binomial ('aegagrus hircus' under
+        genus capra -> 'capra aegagrus hircus'), and a synonym genus replaced by
+        the vocabulary's unless the whole binomial is itself a known name."""
+        n = {k: ((lin or {}).get(k) or "").strip().lower() for k in RANKS}
+        g = n["genus"]
+        if g and n["species"].startswith(g[0] + ". "):     # SpeciesNet 'u. arctos' (grizzly)
+            n["species"] = n["species"][3:]
+        if n["species"] and g and not n["species"].startswith(g + " "):
+            n["species"] = f"{g} {n['species']}"
+        if n["species"] in self.binomial_index:
+            return n
+        a = self.genus_alias.get(g)
+        if a:
+            n["genus"] = a
+            if n["species"]:
+                n["species"] = a + n["species"][len(g):]
+        return n
 
     # ---- resolution -------------------------------------------------------
     def resolve_lineage(self, lin: dict[str, str]) -> tuple[str | None, str]:
         """Return (label, relation) for a lineage dict (any ranks may be missing)."""
-        lin = {k: (lin.get(k) or "").strip().lower() for k in RANKS}
-        if lin["species"] and lin["genus"] and " " not in lin["species"]:
-            lin["species"] = f"{lin['genus']} {lin['species']}"
+        lin = self.norm_lineage(lin)
         pred_rank = next((k for k in reversed(RANKS) if lin[k]), None)
         if pred_rank is None:
             return None, "none"
@@ -120,17 +156,39 @@ class Vocab:
             return c, "exact"
         return None, "none"
 
+    def resolve_name(self, name: str) -> str | None:
+        """A ground-truth label written by a person (vocabulary label, prompt
+        common name, binomial or genus, any case) -> vocabulary label."""
+        def norm(x: str) -> str:            # "white tailed deer" == "White-tailed deer"
+            return " ".join((x or "").lower().replace("-", " ").split())
+        n = norm(name)
+        if not n:
+            return None
+        for m in self.members:
+            if norm(m.label) == n or any(norm(com) == n for _, com in m.prompts):
+                return m.label
+        lab, rel = self.resolve_binomial(n)
+        return lab if lab and rel != "coarser" else None
+
+    def labels_under(self, rank: str, name: str) -> list[str]:
+        """Labels whose every member lies inside taxon (rank, name), e.g.
+        ('family', 'leporidae') -> every rabbit and hare label."""
+        name = name.strip().lower()
+        out = []
+        for lab in self.labels:
+            ms = [m for m in self.members if m.label == lab]
+            if ms and all(m.lineage.get(rank) == name for m in ms):
+                out.append(lab)
+        return out
+
     def pred_rank_name(self, lineage: dict | None, scientific: str | None = None) -> tuple[str, str] | None:
         """Deepest (rank, name) of a prediction, for ancestor checks."""
-        lin = {k: ((lineage or {}).get(k) or "").strip().lower() for k in RANKS}
-        if not any(lin.values()) and scientific:
+        raw = dict(lineage or {})
+        if not any((raw.get(k) or "").strip() for k in RANKS) and scientific:
             parts = scientific.strip().lower().split()
             if parts:
-                lin["genus"] = parts[0]
-                if len(parts) > 1:
-                    lin["species"] = " ".join(parts[:2])
-        if lin["species"] and lin["genus"] and " " not in lin["species"]:
-            lin["species"] = f"{lin['genus']} {lin['species']}"
+                raw = {"genus": parts[0], "species": " ".join(parts[1:])}
+        lin = self.norm_lineage(raw)
         for k in reversed(RANKS):
             if lin[k]:
                 return k, lin[k]
@@ -173,15 +231,19 @@ class Vocab:
         listed_genera = {b.split()[0] for b in self.binomial_index}
         info = {}
         for code, lin in lineages.items():
-            n = {k: (lin.get(k) or "").strip().lower() for k in RANKS}
-            if n["species"] and n["genus"] and " " not in n["species"]:
-                n["species"] = f"{n['genus']} {n['species']}"
+            n = self.norm_lineage(lin)
             lab, rel = self.resolve_lineage(n)
             if lab is None or rel not in ("exact", "finer"):
                 continue
             info[code] = (n, lab, rel)
         has_listed = {lab for n, lab, _ in info.values() if n["species"] in self.binomial_index}
-        keep = set()
+        # A class coarser than the nodes it spans ("Odocoileus spp." against
+        # mule deer + white-tailed deer nodes) is the model's only way to name
+        # them when it has no finer class for any of them: keep it, or every
+        # deer is forced onto elk or coyote. See resolution_groups().
+        groups = self.resolution_groups(lineages)
+        keep = {code for code, lin in lineages.items()
+                if code not in info and self.pred_rank_name(lin) in groups}
         for code, (n, lab, rel) in info.items():
             if n["species"]:
                 if n["species"] in self.binomial_index or lab not in has_listed:
@@ -191,6 +253,45 @@ class Vocab:
             elif n["genus"] and n["genus"] in listed_genera:
                 keep.add(code)
         return keep
+
+    def resolution_groups(self, lineages: dict[str, dict]) -> dict[tuple[str, str], list[str]]:
+        """The model's coarse classes that are its finest name for some nodes.
+
+        `lineages` is the model's class code -> lineage. A class above the
+        nodes' rank (genus Odocoileus over the mule deer and white-tailed deer
+        nodes) is the finest the model can say for every node under it that it
+        has no finer class for: a group at the model's resolution, not a hedge.
+        Finer groups claim their nodes first, so AddaxAI's "squirrel" (family
+        Sciuridae) covers the ground squirrels and marmot but not the
+        chipmunks its genus-level "chipmunk" class already names.
+        Returns (rank, taxon) -> the vocabulary labels it is the finest name
+        for, e.g. {("genus", "odocoileus"): ["mule deer", "white-tailed deer"]}.
+        A coarse class whose nodes all have finer classes (SpeciesNet's
+        "odocoileus species" beside "mule deer") is a roll-up, not returned.
+        """
+        named: set[str] = set()
+        coarse: set[tuple[str, str]] = set()
+        for lin in lineages.values():
+            lab, rel = self.resolve_lineage(lin)
+            if lab is not None and rel in ("exact", "finer"):
+                named.add(lab)
+            elif rel == "coarser":
+                rn = self.pred_rank_name(lin)
+                if rn:
+                    coarse.add(rn)
+        return self.groups_for(named, coarse)
+
+    def groups_for(self, named: set[str], coarse: set[tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
+        """Given the nodes a model names directly and the coarse taxa it has,
+        each coarse taxon's group: the nodes under it nothing finer names."""
+        out: dict[tuple[str, str], list[str]] = {}
+        claimed = set(named)
+        for rn in sorted(coarse, key=lambda t: (-RANKS.index(t[0]), t[1])):   # finest first
+            free = [lab for lab in self.labels_under(*rn) if lab not in claimed]
+            if free:
+                out[rn] = free
+                claimed |= set(free)
+        return out
 
     def species(self) -> list[dict]:
         """The prompts as wytrap Species dicts (the BioCLIP candidate set)."""
