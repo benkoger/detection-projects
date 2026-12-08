@@ -15,6 +15,9 @@ dependencies = [
     "Pillow",
     "numpy",
     "huggingface_hub",
+    "soundfile",
+    "librosa",
+    "dill",
 ]
 
 [project.optional-dependencies]
